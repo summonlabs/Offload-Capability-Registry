@@ -93,9 +93,27 @@ void check_equal(const A& lhs, const B& rhs, const char* expression, const char*
   }
 }
 
-[[nodiscard]] inline int run_all(const char* suite) {
+/// The processes a test starts end with the test program, however it ends.
+inline void bind_children_to_this_process() {
+#if defined(_WIN32)
+  const HANDLE job = ::CreateJobObjectW(nullptr, nullptr);
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  ::SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits));
+  ::AssignProcessToJobObject(job, ::GetCurrentProcess());
+#endif
+}
+
+/// Runs every case, or only the one named \p only. An unknown name is an error.
+[[nodiscard]] inline int run_all(const char* suite, std::string_view only = {}) {
+  bind_children_to_this_process();
+  if (!only.empty() && std::none_of(registry().begin(), registry().end(),
+                                    [&](const TestCase& test) { return only == test.name; })) {
+    return 2;
+  }
   std::size_t failed = 0;
   for (const auto& test : registry()) {
+    if (!only.empty() && only != test.name) continue;
     current_test() = test.name;
     std::cout << "[ RUN  ] " << test.name << std::endl;
     const std::size_t before = failures().size();
@@ -245,7 +263,15 @@ class ChildProcess {
     for (const auto& token : argv) raw.push_back(const_cast<char*>(token.c_str()));
     raw.push_back(nullptr);
     pid_t pid = 0;
-    if (::posix_spawn(&pid, raw[0], nullptr, nullptr, raw.data(), environ) != 0) {
+    // Output and errors of the child go into the pipe.
+    posix_spawn_file_actions_t actions;
+    ::posix_spawn_file_actions_init(&actions);
+    ::posix_spawn_file_actions_adddup2(&actions, fds[1], STDOUT_FILENO);
+    ::posix_spawn_file_actions_adddup2(&actions, fds[1], STDERR_FILENO);
+    ::posix_spawn_file_actions_addclose(&actions, fds[0]);
+    const int spawned = ::posix_spawn(&pid, raw[0], &actions, nullptr, raw.data(), environ);
+    ::posix_spawn_file_actions_destroy(&actions);
+    if (spawned != 0) {
       ::close(fds[0]);
       ::close(fds[1]);
       return nullptr;

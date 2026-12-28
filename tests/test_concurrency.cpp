@@ -274,13 +274,19 @@ OCREG_TEST(repeated_start_stop_under_load_returns_resources_to_baseline) {
     REQUIRE(started.ok());
     const auto before = service.requests_served();
 
+    // The first shutdown ends the service for all of them, so nobody asks for it
+    // before everybody has delivered.
+    std::atomic<int> delivered{0};
     std::vector<std::thread> clients;
     for (int index = 0; index < 3; ++index) {
       clients.emplace_back([&, index] {
         ClientOptions client_options;
         client_options.port = started.value();
         auto client = Client::connect(client_options);
-        if (!client.ok()) return;
+        if (!client.ok()) {
+          delivered.fetch_add(1);
+          return;
+        }
         const auto device =
             reference("sim-nic-restart", static_cast<std::uint32_t>(index + round * 3), 1);
         for (int request = 0; request < 4; ++request) {
@@ -290,6 +296,8 @@ OCREG_TEST(repeated_start_stop_under_load_returns_resources_to_baseline) {
                            static_cast<std::uint64_t>(request + 1), kSecond),
               kSecond);
         }
+        delivered.fetch_add(1);
+        while (delivered.load() < 3) std::this_thread::yield();
         (void)client.value()->shutdown(kSecond);
       });
     }

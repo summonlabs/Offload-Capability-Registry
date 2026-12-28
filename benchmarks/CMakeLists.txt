@@ -1,3 +1,6 @@
+# The benchmarks are built next to the library, where the README runs them.
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}")
+
 add_executable(ocreg_bench_registry bench_registry.cpp)
 target_link_libraries(ocreg_bench_registry PRIVATE OCReg::ocreg)
 ocreg_apply_warnings(ocreg_bench_registry)

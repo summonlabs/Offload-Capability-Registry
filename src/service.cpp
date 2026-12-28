@@ -38,14 +38,20 @@ template <class T, class EncodeFn>
   return envelope;
 }
 
+// The tick of the caller follows the request when it is another one than the
+// request names itself.
+[[nodiscard]] bool read_now(Reader& reader, Tick named, Tick& now) {
+  now = named;
+  return reader.at_end() || (reader.strong(now) && reader.at_end());
+}
+
 }  // namespace
 
 namespace {
 
-// One accepted connection. Closing it is idempotent and is safe to perform from
-// the stopping thread while a worker is blocked reading it: on every supported
-// platform closing the handle cancels the pending read, which a half-close does
-// not reliably do.
+// One accepted connection. The worker that serves it closes it. The stopping
+// thread only interrupts it: a handle that is closed while another thread reads
+// it may belong to another connection by then.
 struct Connection {
   explicit Connection(net::Socket handle) : socket(handle) {}
 
@@ -55,6 +61,11 @@ struct Connection {
     closed = true;
     net::shutdown_both(socket);
     net::close_socket(socket);
+  }
+
+  void interrupt() {
+    std::lock_guard<std::mutex> guard(mutex);
+    if (!closed) net::interrupt(socket);
   }
 
   net::Socket socket = net::kInvalidSocket;
@@ -73,10 +84,13 @@ struct Service::Impl {
   std::atomic<bool> running{false};
   std::atomic<bool> stopping{false};
   std::atomic<bool> shutdown_flag{false};
+  std::atomic<bool> shutdown_answered{false};
 
   std::thread acceptor{};
   std::vector<std::thread> workers{};
 
+  // Serialises start() and stop(): whoever comes second waits for the first.
+  std::mutex lifecycle{};
   std::mutex mutex{};
   std::condition_variable queue_ready{};
   std::condition_variable shutdown_ready{};
@@ -94,6 +108,8 @@ struct Service::Impl {
   [[nodiscard]] ResponseEnvelope dispatch(const FrameHeader& header,
                                           std::span<const std::uint8_t> payload);
 
+  // Reports why a frame is refused. The connection ends with it.
+  void refuse(net::Socket socket, const FrameHeader& header, ReasonCode reason, std::string detail);
   void serve_connection(const std::shared_ptr<Connection>& connection);
   void accept_loop();
   void worker_loop();
@@ -125,20 +141,22 @@ ResponseEnvelope Service::Impl::dispatch(const FrameHeader& header,
     }
     case OpCode::Admit: {
       AdmissionRequest request;
-      if (!decode(reader, request) || !reader.at_end()) {
+      Tick now{};
+      if (!decode(reader, request) || !read_now(reader, request.observed_at, now)) {
         return failure_envelope(ReasonCode::ProtocolFrameMalformed, "admission payload rejected");
       }
-      const Outcome<AdmissionOutcome> outcome = registry->admit(request, request.observed_at);
+      const Outcome<AdmissionOutcome> outcome = registry->admit(request, now);
       if (!outcome.ok()) return failure_envelope(outcome.reason(), outcome.detail());
       return success_envelope(outcome.value().reason, outcome.value(),
                               [](Writer& w, const AdmissionOutcome& v) { encode(w, v); });
     }
     case OpCode::Retire: {
       RetirementRequest request;
-      if (!decode(reader, request) || !reader.at_end()) {
+      Tick now{};
+      if (!decode(reader, request) || !read_now(reader, request.retired_at, now)) {
         return failure_envelope(ReasonCode::ProtocolFrameMalformed, "retirement payload rejected");
       }
-      const Outcome<RetirementOutcome> outcome = registry->retire(request, request.retired_at);
+      const Outcome<RetirementOutcome> outcome = registry->retire(request, now);
       if (!outcome.ok()) return failure_envelope(outcome.reason(), outcome.detail());
       return success_envelope(outcome.value().reason, outcome.value(),
                               [](Writer& w, const RetirementOutcome& v) { encode(w, v); });
@@ -181,6 +199,7 @@ ResponseEnvelope Service::Impl::dispatch(const FrameHeader& header,
       }
       ExportOptions export_options = request.options;
       if (export_options.max_bytes == 0) export_options.max_bytes = kMaxFramePayload;
+      export_options.max_bytes = std::min(export_options.max_bytes, options.max_export_bytes);
       const Outcome<ExportResult> outcome = export_registry(*registry, export_options, request.now);
       if (!outcome.ok()) return failure_envelope(outcome.reason(), outcome.detail());
       ExportResponse response;
@@ -288,7 +307,20 @@ ResponseEnvelope Service::Impl::dispatch(const FrameHeader& header,
       (void)request;
       EvictionLedgerResponse response;
       response.entries = registry->eviction_ledger();
-      response.truncated = false;
+      // The newest entries that fit one frame, and a word about the others.
+      constexpr std::size_t kEnvelopeBytes = 64;
+      std::size_t used = kEnvelopeBytes;
+      std::size_t kept = 0;
+      for (auto entry = response.entries.rbegin(); entry != response.entries.rend(); ++entry) {
+        Writer size;
+        encode(size, *entry);
+        if (used + size.size() > options.max_frame_payload) break;
+        used += size.size();
+        ++kept;
+      }
+      response.truncated = kept < response.entries.size();
+      response.entries.erase(response.entries.begin(),
+                             response.entries.end() - static_cast<std::ptrdiff_t>(kept));
       return success_envelope(ReasonCode::Ok, response,
                               [](Writer& w, const EvictionLedgerResponse& v) { encode(w, v); });
     }
@@ -317,24 +349,32 @@ ResponseEnvelope Service::Impl::dispatch(const FrameHeader& header,
       ResponseEnvelope envelope = success_envelope(
           ReasonCode::Ok, response, [](Writer& w, const BoolResponse& v) { encode(w, v); });
       shutdown_requests.fetch_add(1);
-      // The flag that satisfies the wait predicate is stored while holding the
-      // mutex that guards that predicate. Storing it without the lock would
-      // allow a notification to be lost between the predicate check and the
-      // wait.
-      {
-        std::lock_guard<std::mutex> guard(mutex);
-        shutdown_flag.store(true);
-      }
-      shutdown_ready.notify_all();
+      shutdown_flag.store(true);
       return envelope;
     }
   }
   return failure_envelope(ReasonCode::ProtocolUnknownOpcode, "unhandled opcode");
 }
 
+void Service::Impl::refuse(net::Socket socket, const FrameHeader& header, ReasonCode reason,
+                           std::string detail) {
+  frames_rejected.fetch_add(1);
+  Writer writer;
+  encode(writer, failure_envelope(reason, std::move(detail)));
+  Frame reply;
+  reply.header.opcode = header.opcode;
+  reply.header.request_id = header.request_id;
+  reply.header.flags = static_cast<std::uint16_t>(FrameFlags::Response) |
+                       static_cast<std::uint16_t>(FrameFlags::Failure) |
+                       static_cast<std::uint16_t>(FrameFlags::Final);
+  reply.payload = writer.buffer();
+  if (net::send_all(socket, serialize_frame(reply))) net::finish_and_drain(socket);
+}
+
 void Service::Impl::serve_connection(const std::shared_ptr<Connection>& connection) {
   const net::Socket socket = connection->socket;
   std::uint64_t served = 0;
+  std::uint64_t last_request_id = 0;
   for (;;) {
     if (stopping.load()) break;
     std::array<std::uint8_t, kFrameHeaderSize> header_bytes{};
@@ -345,23 +385,11 @@ void Service::Impl::serve_connection(const std::shared_ptr<Connection>& connecti
     FrameHeader header;
     ReasonCode reason = ReasonCode::Ok;
     if (!decode_frame_header(header_bytes, header, reason)) {
-      frames_rejected.fetch_add(1);
-      ResponseEnvelope envelope = failure_envelope(reason, "frame header rejected");
-      Writer writer;
-      encode(writer, envelope);
-      Frame reply;
-      reply.header.opcode = header.opcode;
-      reply.header.request_id = header.request_id;
-      reply.header.flags = static_cast<std::uint16_t>(FrameFlags::Response) |
-                           static_cast<std::uint16_t>(FrameFlags::Failure) |
-                           static_cast<std::uint16_t>(FrameFlags::Final);
-      reply.payload = writer.buffer();
-      const std::vector<std::uint8_t> bytes = serialize_frame(reply);
-      (void)net::send_all(socket, bytes);
+      refuse(socket, header, reason, "frame header rejected");
       break;
     }
     if (header.payload_len > options.max_frame_payload) {
-      frames_rejected.fetch_add(1);
+      refuse(socket, header, ReasonCode::ProtocolFrameTooLarge, "request exceeds the frame bound");
       break;
     }
     std::vector<std::uint8_t> payload(header.payload_len);
@@ -370,22 +398,16 @@ void Service::Impl::serve_connection(const std::shared_ptr<Connection>& connecti
       bytes_read.fetch_add(payload.size());
     }
     if (!(Digest256::of(payload) == header.payload_digest)) {
-      frames_rejected.fetch_add(1);
-      ResponseEnvelope envelope =
-          failure_envelope(ReasonCode::ProtocolChecksumMismatch, "payload digest mismatch");
-      Writer writer;
-      encode(writer, envelope);
-      Frame reply;
-      reply.header.opcode = header.opcode;
-      reply.header.request_id = header.request_id;
-      reply.header.flags = static_cast<std::uint16_t>(FrameFlags::Response) |
-                           static_cast<std::uint16_t>(FrameFlags::Failure) |
-                           static_cast<std::uint16_t>(FrameFlags::Final);
-      reply.payload = writer.buffer();
-      const std::vector<std::uint8_t> bytes = serialize_frame(reply);
-      (void)net::send_all(socket, bytes);
+      refuse(socket, header, ReasonCode::ProtocolChecksumMismatch, "payload digest mismatch");
       break;
     }
+    // Request identifiers rise within a connection; one that does not is a frame
+    // that was sent before.
+    if (served > 0 && header.request_id <= last_request_id) {
+      refuse(socket, header, ReasonCode::ProtocolRequestIdReplay, "request identifier was used");
+      break;
+    }
+    last_request_id = header.request_id;
 
     const ResponseEnvelope envelope = dispatch(header, payload);
     Writer writer;
@@ -395,7 +417,9 @@ void Service::Impl::serve_connection(const std::shared_ptr<Connection>& connecti
     reply.header.request_id = header.request_id;
     reply.header.flags = static_cast<std::uint16_t>(FrameFlags::Response) |
                          static_cast<std::uint16_t>(FrameFlags::Final);
-    if (is_failure(envelope.reason)) {
+    // Only an answer has a body, and not every refusal has a failure code: an
+    // unknown device is one of them.
+    if (is_failure(envelope.reason) || envelope.body.empty()) {
       reply.header.flags |= static_cast<std::uint16_t>(FrameFlags::Failure);
     }
     reply.payload = writer.buffer();
@@ -409,7 +433,19 @@ void Service::Impl::serve_connection(const std::shared_ptr<Connection>& connecti
       reply.header.flags |= static_cast<std::uint16_t>(FrameFlags::Failure);
     }
     const std::vector<std::uint8_t> bytes = serialize_frame(reply);
-    if (!net::send_all(socket, bytes)) break;
+    const bool sent = net::send_all(socket, bytes);
+    if (header.opcode == OpCode::Shutdown && !envelope.body.empty()) {
+      // Whoever waits for this stops the service, so the reply goes first. The
+      // flag that satisfies the wait predicate is stored while holding the mutex
+      // that guards that predicate. Storing it without the lock would allow a
+      // notification to be lost between the predicate check and the wait.
+      {
+        std::lock_guard<std::mutex> guard(mutex);
+        shutdown_answered.store(true);
+      }
+      shutdown_ready.notify_all();
+    }
+    if (!sent) break;
     bytes_written.fetch_add(bytes.size());
     requests_served.fetch_add(1);
     ++served;
@@ -428,7 +464,7 @@ void Service::Impl::accept_loop() {
   for (;;) {
     auto accepted = net::accept_one(listener);
     if (!accepted.ok()) {
-      if (stopping.load()) break;
+      if (stopping.load() || accepted.reason() == ReasonCode::TransportUnavailable) break;
       continue;
     }
     const net::Socket socket = accepted.value();
@@ -439,7 +475,8 @@ void Service::Impl::accept_loop() {
     bool queued = false;
     {
       std::lock_guard<std::mutex> guard(mutex);
-      if (active.size() + queue.size() < options.max_connections) {
+      if (active.size() + queue.size() < options.max_connections &&
+          queue.size() < std::max<std::size_t>(options.max_queued_requests, 1)) {
         queue.push_back(socket);
         queued = true;
       }
@@ -477,7 +514,6 @@ void Service::Impl::worker_loop() {
       }
     }
     serve_connection(connection);
-    if (stopping.load() && queue.empty()) return;
   }
 }
 
@@ -490,6 +526,7 @@ Service::Service(Registry& registry, ServerOptions options)
 Service::~Service() { stop(); }
 
 Outcome<std::uint16_t> Service::start() {
+  std::lock_guard<std::mutex> lifecycle(impl_->lifecycle);
   if (impl_->running.load()) {
     return Outcome<std::uint16_t>(
         Status::failure(ReasonCode::AlreadyPresent, "service is already running"));
@@ -498,6 +535,7 @@ Outcome<std::uint16_t> Service::start() {
     std::lock_guard<std::mutex> guard(impl_->mutex);
     impl_->stopping.store(false);
     impl_->shutdown_flag.store(false);
+    impl_->shutdown_answered.store(false);
   }
 
   std::uint16_t bound_port = 0;
@@ -521,7 +559,7 @@ Outcome<std::uint16_t> Service::start() {
 void Service::wait_for_shutdown() {
   std::unique_lock<std::mutex> lock(impl_->mutex);
   impl_->shutdown_ready.wait(lock, [this] {
-    return impl_->shutdown_flag.load() || impl_->stopping.load();
+    return impl_->shutdown_answered.load() || impl_->stopping.load();
   });
 }
 
@@ -529,6 +567,7 @@ bool Service::shutdown_requested() const noexcept { return impl_->shutdown_flag.
 
 void Service::stop() {
   if (!impl_) return;
+  std::lock_guard<std::mutex> lifecycle(impl_->lifecycle);
   {
     // The stop flag satisfies two wait predicates (the acceptor queue and the
     // shutdown barrier), so it is set under the mutex that guards them.
@@ -547,11 +586,12 @@ void Service::stop() {
   // connection sees the stop flag and leaves the loop. This is a real
   // synchronisation, not a poll and not a timeout.
   if (impl_->listener != net::kInvalidSocket) {
-    const std::string address =
-        impl_->options.bind_address.empty() ? std::string("127.0.0.1") : impl_->options.bind_address;
-    auto wake = net::connect_to(address, impl_->bound_port);
+    // A listener on every address is reached through the loopback address.
+    const bool any = impl_->options.bind_address.empty() || impl_->options.bind_address == "0.0.0.0";
+    auto wake = net::connect_to(any ? std::string("127.0.0.1") : impl_->options.bind_address,
+                                impl_->bound_port);
     if (wake.ok()) net::close_socket(wake.value());
-    net::shutdown_both(impl_->listener);
+    net::interrupt(impl_->listener);
   }
   if (impl_->acceptor.joinable()) impl_->acceptor.join();
   if (impl_->listener != net::kInvalidSocket) {
@@ -561,9 +601,7 @@ void Service::stop() {
 
   {
     std::lock_guard<std::mutex> guard(impl_->mutex);
-    // Closing, not half-closing: a worker blocked in a read is released by the
-    // close. A half-close alone does not reliably release it everywhere.
-    for (const auto& connection : impl_->active) connection->close_once();
+    for (const auto& connection : impl_->active) connection->interrupt();
     for (const auto socket : impl_->queue) {
       net::shutdown_both(socket);
       net::close_socket(socket);

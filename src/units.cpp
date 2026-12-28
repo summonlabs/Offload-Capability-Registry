@@ -25,7 +25,8 @@ struct U128 {
 #if defined(_MSC_VER) && defined(_M_X64)
   result.lo = _umul128(a, b, &result.hi);
 #elif defined(__SIZEOF_INT128__)
-  const unsigned __int128 product = static_cast<unsigned __int128>(a) * b;
+  __extension__ using Wide = unsigned __int128;
+  const Wide product = static_cast<Wide>(a) * b;
   result.lo = static_cast<std::uint64_t>(product);
   result.hi = static_cast<std::uint64_t>(product >> 64);
 #else

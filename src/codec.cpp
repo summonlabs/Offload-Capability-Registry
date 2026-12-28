@@ -89,16 +89,6 @@ template <class E, class Converter>
   }
 }
 
-[[nodiscard]] bool decision_kind_from(std::uint16_t raw, DecisionKind& out) noexcept {
-  switch (raw) {
-    case 1: out = DecisionKind::Compatible; return true;
-    case 2: out = DecisionKind::Incompatible; return true;
-    case 3: out = DecisionKind::Unknown; return true;
-    case 4: out = DecisionKind::Conflicted; return true;
-    default: return false;
-  }
-}
-
 [[nodiscard]] bool boot_policy_from(std::uint16_t raw, BootPolicy& out) noexcept {
   switch (raw) {
     case 1: out = BootPolicy::ConservativeFence; return true;
@@ -115,12 +105,6 @@ template <class E, class Converter>
   }
 }
 
-[[nodiscard]] bool recovery_class_from(std::uint16_t raw, RecoveryClass& out) noexcept {
-  if (raw < 1 || raw > 6) return false;
-  out = static_cast<RecoveryClass>(raw);
-  return true;
-}
-
 [[nodiscard]] bool reason_from(std::uint16_t raw, ReasonCode& out) noexcept {
   switch (raw) {
 #define OCREG_REASON_MATCH(code, numeric, category, failure) \
@@ -132,10 +116,6 @@ template <class E, class Converter>
 }
 
 // Canonical container helpers -------------------------------------------------
-
-void encode_name(Writer& w, const Name& value) { w.name(value); }
-
-[[nodiscard]] bool decode_name(Reader& r, Name& out) noexcept { return r.name(out); }
 
 void encode_device_identity(Writer& w, const DeviceIdentity& value) {
   w.name_id(value.provider);
@@ -306,6 +286,7 @@ void encode_registry_policy(Writer& w, const RegistryPolicy& value) {
     return false;
   }
   value.sources.clear();
+  if (!r.holds(count)) return false;
   value.sources.resize(count);
   for (std::uint32_t i = 0; i < count; ++i) {
     if (!decode_source_policy(r, value.sources[i])) return false;
@@ -379,81 +360,11 @@ void encode_incarnation_entry(Writer& w, const DeviceIncarnationEntry& value) {
     return false;
   }
   value.history.clear();
+  if (!r.holds(count)) return false;
   value.history.resize(count);
   for (std::uint32_t i = 0; i < count; ++i) {
     if (!r.strong(value.history[i])) return false;
   }
-  return true;
-}
-
-void encode_stats(Writer& w, const RegistryStats& value) {
-  w.u64(value.devices);
-  w.u64(value.incarnations);
-  w.u64(value.streams);
-  w.u64(value.records_total);
-  w.u64(value.records_active);
-  w.u64(value.records_superseded);
-  w.u64(value.records_retired);
-  w.u64(value.records_rejected);
-  w.u64(value.records_fenced);
-  w.u64(value.records_stale);
-  w.u64(value.records_outranked);
-  w.u64(value.records_evicted);
-  w.u64(value.conflicts_open);
-  w.u64(value.conflicts_resolved);
-  w.u64(value.tombstones);
-  w.u64(value.resolutions);
-  w.u64(value.eviction_ledger_dropped);
-  w.u64(value.conflicts_dropped);
-  w.u64(value.resolutions_dropped);
-  w.u64(value.tombstones_dropped);
-  w.u64(value.decisions_emitted);
-  w.u64(value.decisions_evicted);
-  w.u64(value.admissions_accepted);
-  w.u64(value.admissions_idempotent);
-  w.u64(value.admissions_rejected);
-  w.u64(value.retirements_accepted);
-  w.u64(value.retirements_rejected);
-  w.strong(value.registry_epoch);
-  w.strong(value.rule_generation);
-  w.strong(value.policy_revision);
-  w.strong(value.boot_epoch);
-  w.strong(value.logical_tick);
-}
-
-[[nodiscard]] bool decode_stats(Reader& r, RegistryStats& value) noexcept {
-  value.devices = r.u64();
-  value.incarnations = r.u64();
-  value.streams = r.u64();
-  value.records_total = r.u64();
-  value.records_active = r.u64();
-  value.records_superseded = r.u64();
-  value.records_retired = r.u64();
-  value.records_rejected = r.u64();
-  value.records_fenced = r.u64();
-  value.records_stale = r.u64();
-  value.records_outranked = r.u64();
-  value.records_evicted = r.u64();
-  value.conflicts_open = r.u64();
-  value.conflicts_resolved = r.u64();
-  value.tombstones = r.u64();
-  value.resolutions = r.u64();
-  value.eviction_ledger_dropped = r.u64();
-  value.conflicts_dropped = r.u64();
-  value.resolutions_dropped = r.u64();
-  value.tombstones_dropped = r.u64();
-  value.decisions_emitted = r.u64();
-  value.decisions_evicted = r.u64();
-  value.admissions_accepted = r.u64();
-  value.admissions_idempotent = r.u64();
-  value.admissions_rejected = r.u64();
-  value.retirements_accepted = r.u64();
-  value.retirements_rejected = r.u64();
-  if (!r.strong(value.registry_epoch)) return false;
-  if (!r.strong(value.rule_generation)) return false;
-  if (!r.strong(value.policy_revision)) return false;
-  if (!r.strong(value.boot_epoch)) return false;
-  if (!r.strong(value.logical_tick)) return false;
   return true;
 }
 
@@ -671,8 +582,11 @@ bool decode(Reader& r, SemVer& value) {
     text.push_back('+');
     text.append(build);
   }
+  // A qualifier that contains the separator of the other one would come back as
+  // a different version.
   const auto canonical = SemVer::parse(text);
-  if (!canonical.has_value()) {
+  if (!canonical.has_value() || canonical->prerelease() != prerelease ||
+      canonical->build() != build) {
     r.fail(ReasonCode::RejectedMalformedVersion);
     return false;
   }
@@ -958,6 +872,7 @@ bool decode(Reader& r, ConflictGroup& value) {
     return false;
   }
   parsed.members.clear();
+  if (!r.holds(member_count)) return false;
   parsed.members.resize(member_count);
   for (std::uint32_t i = 0; i < member_count; ++i) {
     if (!decode_evidence_id(r, parsed.members[i])) return false;
@@ -969,6 +884,7 @@ bool decode(Reader& r, ConflictGroup& value) {
     return false;
   }
   parsed.generations.clear();
+  if (!r.holds(generation_count)) return false;
   parsed.generations.resize(generation_count);
   for (std::uint32_t i = 0; i < generation_count; ++i) {
     if (!r.strong(parsed.generations[i])) return false;
@@ -1004,6 +920,7 @@ bool decode(Reader& r, ConflictResolution& value) {
     return false;
   }
   parsed.rejected_members.clear();
+  if (!r.holds(count)) return false;
   parsed.rejected_members.resize(count);
   for (std::uint32_t i = 0; i < count; ++i) {
     if (!decode_evidence_id(r, parsed.rejected_members[i])) return false;
@@ -1119,6 +1036,7 @@ bool decode(Reader& r, CapabilityRequirement& value) {
     return false;
   }
   parsed.required_limits.clear();
+  if (!r.holds(limit_count)) return false;
   parsed.required_limits.resize(limit_count);
   for (std::uint32_t i = 0; i < limit_count; ++i) {
     if (!decode(r, parsed.required_limits[i])) return false;
@@ -1174,6 +1092,7 @@ bool decode(Reader& r, Status& value) {
     return false;
   }
   value.detail.assign(detail);
+  value.failed = is_failure(value.code);
   return true;
 }
 
@@ -1241,6 +1160,7 @@ bool decode(Reader& r, RegistryState& value) {
       return false;
     }
     target.clear();
+    if (!r.holds(count)) return false;
     target.resize(count);
     for (std::uint32_t i = 0; i < count; ++i) {
       if (!read_one(target[i])) return false;

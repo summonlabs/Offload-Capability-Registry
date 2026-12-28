@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <deque>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -150,6 +151,30 @@ struct RecordById {
   }
   reason = ReasonCode::Ok;
   return true;
+}
+
+// An identity that could not be read back from a store is refused where it
+// enters, not when the store is opened again.
+[[nodiscard]] ReasonCode device_fault(const DeviceIdentity& device) noexcept {
+  if (device.provider.empty() || device.model.empty() ||
+      (device.serial.has_value() && device.serial->empty())) {
+    return ReasonCode::RejectedMalformedName;
+  }
+  return device.unit_index > kMaxDeviceUnitIndex ? ReasonCode::RejectedMalformedDocument
+                                                 : ReasonCode::Ok;
+}
+
+// True when both describe one observation. What the registry stamps on a record
+// when it admits it (epoch, boot, policy revision, authority) is not part of it.
+[[nodiscard]] bool same_observation(const CapabilityEvidence& lhs,
+                                    const CapabilityEvidence& rhs) noexcept {
+  return lhs.generation == rhs.generation && lhs.source_incarnation == rhs.source_incarnation &&
+         lhs.capability_version == rhs.capability_version && lhs.features == rhs.features &&
+         lhs.limits == rhs.limits && lhs.firmware_version == rhs.firmware_version &&
+         lhs.firmware_generation == rhs.firmware_generation &&
+         lhs.runtime_version == rhs.runtime_version &&
+         lhs.runtime_generation == rhs.runtime_generation && lhs.observed_at == rhs.observed_at &&
+         lhs.valid_until == rhs.valid_until;
 }
 
 [[nodiscard]] bool records_differ(const CapabilityEvidence& lhs,
@@ -369,6 +394,22 @@ struct Registry::Impl {
   // the oldest entry, which must not cost a shift of the whole queue.
   std::deque<DecisionId> decision_order{};
 
+  // The logical clock never runs backwards: what was recovered at one tick is
+  // not judged at an earlier one, where it would look fresh again.
+  [[nodiscard]] Tick clock(Tick now) const noexcept {
+    return now < logical_tick_value ? logical_tick_value : now;
+  }
+
+  // Keeps the next incarnation above every one that was seen. The last value is
+  // never given out: it means that there is none left.
+  void note_incarnation(IncarnationId incarnation) noexcept {
+    if (next_incarnation <= incarnation.value()) {
+      next_incarnation = incarnation.value() == std::numeric_limits<std::uint64_t>::max()
+                             ? incarnation.value()
+                             : incarnation.value() + 1;
+    }
+  }
+
   // --- Containers (caller holds the lock) ----------------------------------
 
   [[nodiscard]] const DeviceIncarnationEntry* find_device(const DeviceIdentity& device) const {
@@ -431,10 +472,14 @@ struct Registry::Impl {
   }
 
   [[nodiscard]] const ConflictResolution* find_resolution(const ConflictId& id) const {
+    const ConflictResolution* latest = nullptr;
     for (const auto& resolution : resolution_table) {
-      if (resolution.conflict == id) return &resolution;
+      if (resolution.conflict == id &&
+          (latest == nullptr || latest->resolved_at < resolution.resolved_at)) {
+        latest = &resolution;
+      }
     }
-    return nullptr;
+    return latest;
   }
 
   // --- State derivation -----------------------------------------------------
@@ -444,6 +489,7 @@ struct Registry::Impl {
     EvidenceState state = EvidenceState::Rejected;
     ReasonCode reason = ReasonCode::Ok;
     Tick age{};
+    AuthorityRank authority = AuthorityRank::None;  // what policy assigns now
   };
 
   struct Derivation {
@@ -526,6 +572,7 @@ struct Registry::Impl {
         DerivedFact fact;
         fact.record = &record;
         fact.age = observed_age(now, record.evidence.observed_at);
+        fact.authority = source == nullptr ? record.evidence.authority : source->authority;
         fact.state = classify(record, stream, source, device, now, max_age_override, fact.reason);
         result.facts.push_back(fact);
       }
@@ -533,12 +580,12 @@ struct Registry::Impl {
 
     AuthorityRank highest = AuthorityRank::None;
     for (const auto& fact : result.facts) {
-      if (fact.state == EvidenceState::Active && fact.record->evidence.authority > highest) {
-        highest = fact.record->evidence.authority;
+      if (fact.state == EvidenceState::Active && fact.authority > highest) {
+        highest = fact.authority;
       }
     }
     for (auto& fact : result.facts) {
-      if (fact.state == EvidenceState::Active && fact.record->evidence.authority < highest) {
+      if (fact.state == EvidenceState::Active && fact.authority < highest) {
         fact.state = EvidenceState::Outranked;
         fact.reason = ReasonCode::ConflictOutranked;
       }
@@ -733,14 +780,10 @@ struct Registry::Impl {
     entry.id = position->evidence.id();
     entry.key = candidate.key;
     entry.generation = position->evidence.generation;
-    entry.state_at_eviction = position->lifecycle == EvidenceLifecycle::Retired
-                                  ? EvidenceState::Retired
-                                  : (position->lifecycle == EvidenceLifecycle::Rejected
-                                         ? EvidenceState::Rejected
-                                         : (position->evidence.generation <
-                                                    stream_it->second.max_generation
-                                                ? EvidenceState::Superseded
-                                                : EvidenceState::Outranked));
+    const Derivation derivation = derive(candidate.key.device, candidate.key.kind, now, Tick{});
+    for (const auto& fact : derivation.facts) {
+      if (fact.record == &*position) entry.state_at_eviction = fact.state;
+    }
     entry.reason = entry.state_at_eviction == EvidenceState::Retired
                        ? ReasonCode::EvictedRetired
                        : (entry.state_at_eviction == EvidenceState::Superseded
@@ -749,20 +792,17 @@ struct Registry::Impl {
     entry.evicted_at = now;
 
     ++counters.evictions_total;
-    if (eviction_table.size() >= policy.limits.max_eviction_ledger) {
-      eviction_table.erase(eviction_table.begin());
+    eviction_table.push_back(entry);
+    while (eviction_table.size() > policy.limits.max_eviction_ledger) {
+      eviction_table.pop_front();
       ++counters.eviction_ledger_dropped;
     }
-    eviction_table.push_back(entry);
     out.push_back(entry.id);
 
     records.erase(position);
     if (total_records > 0) --total_records;
-    RecordGeneration highest{};
-    for (const auto& record : records) {
-      if (record.evidence.generation > highest) highest = record.evidence.generation;
-    }
-    stream_it->second.max_generation = highest;
+    // The stream keeps its newest generation, whoever held it: an older one does
+    // not become current because the newest record had to go.
     return true;
   }
 
@@ -803,15 +843,25 @@ struct Registry::Impl {
     decision_order.push_back(decision.id);
   }
 
+  // A conflict has one resolution: the latest one. When the table is full, one
+  // that applies to no open conflict goes first, then the oldest.
   void push_resolution(const ConflictResolution& resolution) {
-    for (auto& existing : resolution_table) {
-      if (existing.id == resolution.id) {
-        existing = resolution;
-        return;
-      }
-    }
-    if (resolution_table.size() >= policy.limits.max_resolutions) {
-      resolution_table.erase(resolution_table.begin());
+    std::erase_if(resolution_table, [&resolution](const ConflictResolution& existing) {
+      return existing.conflict == resolution.conflict;
+    });
+    const auto open = [this](const ConflictResolution& entry) {
+      return std::any_of(conflict_table.begin(), conflict_table.end(),
+                         [&entry](const ConflictGroup& group) { return group.id == entry.conflict; });
+    };
+    while (!resolution_table.empty() &&
+           resolution_table.size() >= policy.limits.max_resolutions) {
+      resolution_table.erase(std::min_element(
+          resolution_table.begin(), resolution_table.end(),
+          [&open](const ConflictResolution& a, const ConflictResolution& b) {
+            const bool a_open = open(a);
+            const bool b_open = open(b);
+            return a_open != b_open ? b_open : a.resolved_at < b.resolved_at;
+          }));
       ++counters.resolutions_dropped;
     }
     resolution_table.push_back(resolution);
@@ -824,6 +874,12 @@ struct Registry::Impl {
     auto& slot = group.tombstones[tombstone.key.source];
     if (slot.generation >= tombstone.generation && !slot.key.source.empty()) return;
     slot = tombstone;
+    trim_tombstones(&tombstone.key);
+  }
+
+  // Drops the oldest tombstones above the bound and accounts for them. The one
+  // that was just written stays.
+  void trim_tombstones(const EvidenceKey* keep) {
     std::size_t count = 0;
     for (const auto& [device, kinds] : world.groups) {
       (void)device;
@@ -832,31 +888,23 @@ struct Registry::Impl {
         count += state.tombstones.size();
       }
     }
-    if (count > policy.limits.max_tombstones) {
-      // Drop the oldest tombstone in the whole registry and account for it.
-      bool removed = false;
-      Tick oldest{};
-      DeviceIncarnationRef oldest_device{};
-      CapabilityKind oldest_kind = CapabilityKind::PacketClassification;
-      SourceId oldest_source{};
+    for (; count > policy.limits.max_tombstones; --count) {
+      const RetirementRecord* oldest = nullptr;
       for (const auto& [device, kinds] : world.groups) {
+        (void)device;
         for (const auto& [kind, state] : kinds) {
+          (void)kind;
           for (const auto& [source_id, record] : state.tombstones) {
-            if (!removed || record.retired_at < oldest) {
-              oldest = record.retired_at;
-              oldest_device = device;
-              oldest_kind = kind;
-              oldest_source = source_id;
-              removed = true;
-            }
+            (void)source_id;
+            if (keep != nullptr && record.key == *keep) continue;
+            if (oldest == nullptr || record.retired_at < oldest->retired_at) oldest = &record;
           }
         }
       }
-      if (removed && !(oldest_device == tombstone.key.device && oldest_kind == tombstone.key.kind &&
-                       oldest_source == tombstone.key.source)) {
-        world.groups[oldest_device][oldest_kind].tombstones.erase(oldest_source);
-        ++counters.tombstones_dropped;
-      }
+      if (oldest == nullptr) return;
+      const EvidenceKey key = oldest->key;
+      world.groups[key.device][key.kind].tombstones.erase(key.source);
+      ++counters.tombstones_dropped;
     }
   }
 
@@ -933,6 +981,13 @@ struct Registry::Impl {
         }
       }
     }
+    // What was evicted is gone, but its generation has been seen.
+    for (const auto& eviction : state.evictions) {
+      if (eviction.state_at_eviction == EvidenceState::Rejected) continue;
+      Stream& stream =
+          world.groups[eviction.key.device][eviction.key.kind].streams[eviction.key.source];
+      if (eviction.generation > stream.max_generation) stream.max_generation = eviction.generation;
+    }
     for (const auto& tombstone : state.tombstones) {
       world.groups[tombstone.key.device][tombstone.key.kind].tombstones[tombstone.key.source] =
           tombstone;
@@ -994,6 +1049,9 @@ struct Registry::Impl {
 // --- Construction -----------------------------------------------------------
 
 Registry::Registry(RegistryPolicy policy) : impl_(std::make_unique<Impl>()) {
+  // Some thread libraries set a shared lock up when it is taken first, and do
+  // not survive several threads doing that at once.
+  std::unique_lock lock(impl_->mutex);
   impl_->policy = std::move(policy);
   std::sort(impl_->policy.sources.begin(), impl_->policy.sources.end());
   impl_->rule_generation_value = impl_->policy.rule_generation;
@@ -1001,6 +1059,7 @@ Registry::Registry(RegistryPolicy policy) : impl_(std::make_unique<Impl>()) {
 
 Registry::Registry(RegistryPolicy policy, RegistryState restored)
     : impl_(std::make_unique<Impl>()) {
+  std::unique_lock lock(impl_->mutex);
   RegistryPolicy merged = std::move(policy);
   std::sort(merged.sources.begin(), merged.sources.end());
   impl_->adopt(std::move(restored));
@@ -1021,6 +1080,13 @@ Outcome<AdmissionOutcome> Registry::admit(const AdmissionRequest& request, Tick 
     return Outcome<AdmissionOutcome>(Status::failure(reason, detail));
   };
 
+  now = impl.clock(now);
+  if (const ReasonCode fault = device_fault(request.device.device); fault != ReasonCode::Ok) {
+    return reject(fault, "device identity rejected");
+  }
+  if (request.device.incarnation.is_unset()) {
+    return reject(ReasonCode::RejectedZeroIncarnation, "incarnation must be non-zero");
+  }
   if (request.generation.is_unset()) {
     return reject(ReasonCode::RejectedGenerationRegression, "stream generation must be non-zero");
   }
@@ -1042,6 +1108,9 @@ Outcome<AdmissionOutcome> Registry::admit(const AdmissionRequest& request, Tick 
     if (impl.policy.require_configured_source) {
       return reject(ReasonCode::RejectedUnknownSource, "source has no policy entry");
     }
+    if (request.source.source.empty()) {
+      return reject(ReasonCode::RejectedMalformedName, "source id is empty");
+    }
   } else {
     if (source->trust == SourceTrustState::Revoked) {
       return reject(ReasonCode::RejectedSourceRevoked, "source is revoked");
@@ -1052,9 +1121,12 @@ Outcome<AdmissionOutcome> Registry::admit(const AdmissionRequest& request, Tick 
   }
 
   ReasonCode validation = ReasonCode::Ok;
-  if (request.features.size() > impl.policy.limits.max_features_per_record ||
-      request.limits.size() > impl.policy.limits.max_limits_per_record) {
+  if (request.features.size() > impl.policy.limits.max_features_per_record) {
     return reject(ReasonCode::RejectedFeatureBudgetExceeded,
+                  "record exceeds the configured width bound");
+  }
+  if (request.limits.size() > impl.policy.limits.max_limits_per_record) {
+    return reject(ReasonCode::RejectedLimitBudgetExceeded,
                   "record exceeds the configured width bound");
   }
   if (!feature_set_valid(request.features, request.kind, validation)) {
@@ -1064,32 +1136,22 @@ Outcome<AdmissionOutcome> Registry::admit(const AdmissionRequest& request, Tick 
     return reject(validation, "limit set rejected");
   }
 
-  DeviceIncarnationEntry* device_entry = impl.find_device_mutable(request.device.device);
-  if (device_entry == nullptr) {
-    if (impl.incarnation_table.size() >= impl.policy.limits.max_devices) {
-      return reject(ReasonCode::RejectedDeviceBudgetExhausted, "device bound reached");
+  // Every bound is checked before anything is registered: a refused admission
+  // leaves no device and no incarnation behind.
+  const std::uint64_t previous_next_incarnation = impl.next_incarnation;
+  std::optional<DeviceIncarnationEntry> previous_device;
+  bool known_incarnation = false;
+  if (const DeviceIncarnationEntry* existing = impl.find_device(request.device.device);
+      existing != nullptr) {
+    previous_device = *existing;
+    known_incarnation = std::find(existing->history.begin(), existing->history.end(),
+                                  request.device.incarnation) != existing->history.end();
+    if (!known_incarnation &&
+        existing->history.size() >= impl.policy.limits.max_incarnations_per_device) {
+      return reject(ReasonCode::RejectedDeviceBudgetExhausted, "incarnation bound reached");
     }
-    DeviceIncarnationEntry entry;
-    entry.device = request.device.device;
-    entry.current = request.device.incarnation;
-    entry.history.push_back(request.device.incarnation);
-    impl.incarnation_table[request.device.device] = std::move(entry);
-    if (impl.next_incarnation <= request.device.incarnation.value()) {
-      impl.next_incarnation = request.device.incarnation.value() + 1;
-    }
-  } else {
-    const bool known = std::find(device_entry->history.begin(), device_entry->history.end(),
-                                 request.device.incarnation) != device_entry->history.end();
-    if (!known) {
-      if (device_entry->history.size() >= impl.policy.limits.max_incarnations_per_device) {
-        return reject(ReasonCode::RejectedDeviceBudgetExhausted, "incarnation bound reached");
-      }
-      device_entry->history.push_back(request.device.incarnation);
-      std::sort(device_entry->history.begin(), device_entry->history.end());
-    }
-    if (impl.next_incarnation <= request.device.incarnation.value()) {
-      impl.next_incarnation = request.device.incarnation.value() + 1;
-    }
+  } else if (impl.incarnation_table.size() >= impl.policy.limits.max_devices) {
+    return reject(ReasonCode::RejectedDeviceBudgetExhausted, "device bound reached");
   }
 
   const EvidenceKey key{request.device, request.kind, request.source.source};
@@ -1102,6 +1164,17 @@ Outcome<AdmissionOutcome> Registry::admit(const AdmissionRequest& request, Tick 
     return reject(ReasonCode::RejectedRetiredStream,
                   "stream is retired at this generation or later");
   }
+
+  if (!known_incarnation) {
+    DeviceIncarnationEntry& entry = impl.incarnation_table[request.device.device];
+    if (!previous_device.has_value()) {
+      entry.device = request.device.device;
+      entry.current = request.device.incarnation;
+    }
+    entry.history.push_back(request.device.incarnation);
+    std::sort(entry.history.begin(), entry.history.end());
+  }
+  impl.note_incarnation(request.device.incarnation);
 
   CapabilityEvidence evidence;
   evidence.key = key;
@@ -1125,29 +1198,33 @@ Outcome<AdmissionOutcome> Registry::admit(const AdmissionRequest& request, Tick 
   detail::refresh_evidence_id(evidence);
   const EvidenceId incoming = evidence.id();
   Stream& stream = impl.ensure_group(key).streams[key.source];
-
   const auto duplicate = std::find_if(stream.records.begin(), stream.records.end(),
-                                     [&incoming](const StoredEvidence& candidate) {
-                                       return candidate.evidence.id() == incoming;
+                                     [&evidence](const StoredEvidence& candidate) {
+                                       return same_observation(candidate.evidence, evidence);
                                      });
   if (duplicate != stream.records.end()) {
     ++impl.counters.admissions_idempotent;
     AdmissionOutcome outcome;
-    outcome.id = incoming;
+    outcome.id = duplicate->evidence.id();
     outcome.reason = ReasonCode::AlreadyPresent;
     outcome.idempotent = true;
     outcome.stream_generation = stream.max_generation;
     const Impl::Derivation derivation = impl.derive(key.device, key.kind, now, Tick{});
     for (const auto& fact : derivation.facts) {
-      if (fact.record->evidence.id() == incoming) outcome.state = fact.state;
+      if (fact.record->evidence.id() == outcome.id) outcome.state = fact.state;
     }
     return Outcome<AdmissionOutcome>(outcome);
   }
 
   const bool generation_regression =
       stream.max_generation.value() != 0 && request.generation < stream.max_generation;
+  // Something else has this generation. Without a record of it (it was evicted)
+  // the newest generation may be delivered again.
   const bool generation_collision =
-      stream.max_generation.value() != 0 && request.generation == stream.max_generation;
+      std::any_of(stream.records.begin(), stream.records.end(),
+                  [&request](const StoredEvidence& candidate) {
+                    return candidate.evidence.generation == request.generation;
+                  });
   if (generation_regression || generation_collision) {
     const ReasonCode reason = generation_regression ? ReasonCode::RejectedSupersededGeneration
                                                     : ReasonCode::RejectedGenerationCollision;
@@ -1219,12 +1296,8 @@ Outcome<AdmissionOutcome> Registry::admit(const AdmissionRequest& request, Tick 
         records.erase(position);
         if (impl.total_records > 0) --impl.total_records;
       }
-      RecordGeneration highest{};
-      for (const auto& record : records) {
-        if (record.evidence.generation > highest) highest = record.evidence.generation;
-      }
-      group->streams[key.source].max_generation = highest;
-      if (group->streams[key.source].records.empty()) group->streams.erase(key.source);
+      group->streams[key.source].max_generation = previous_max;
+      if (records.empty() && previous_max.is_unset()) group->streams.erase(key.source);
       if (group->streams.empty() && group->tombstones.empty()) {
         auto kinds = impl.find_kind_map(key.device);
         if (kinds != nullptr) {
@@ -1233,6 +1306,12 @@ Outcome<AdmissionOutcome> Registry::admit(const AdmissionRequest& request, Tick 
         }
       }
     }
+    if (previous_device.has_value()) {
+      impl.incarnation_table[request.device.device] = *previous_device;
+    } else {
+      impl.incarnation_table.erase(request.device.device);
+    }
+    impl.next_incarnation = previous_next_incarnation;
     ++impl.counters.admissions_rejected;
     return Outcome<AdmissionOutcome>(
         Status::failure(ReasonCode::RejectedRecordBudgetExhausted,
@@ -1240,12 +1319,16 @@ Outcome<AdmissionOutcome> Registry::admit(const AdmissionRequest& request, Tick 
   }
 
   ++impl.counters.admissions_accepted;
+  const bool was_in_conflict = impl.find_conflict(key.device, key.kind) != nullptr;
   impl.refresh_conflict(key.device, key.kind, now);
   const Impl::Derivation derivation = impl.derive(key.device, key.kind, now, Tick{});
   for (const auto& fact : derivation.facts) {
     if (fact.record->evidence.id() == incoming) outcome.state = fact.state;
   }
-  if (derivation.disagrees) outcome.conflict = derivation.conflict;
+  if (derivation.disagrees) {
+    outcome.conflict = derivation.conflict;
+    outcome.conflicts_opened = was_in_conflict ? 0 : 1;
+  }
   return Outcome<AdmissionOutcome>(outcome);
 }
 
@@ -1261,9 +1344,18 @@ Outcome<RetirementOutcome> Registry::retire(const RetirementRequest& request, Ti
   if (request.generation.is_unset()) {
     return reject(ReasonCode::RejectedGenerationRegression, "retirement generation must be non-zero");
   }
-  if (impl.policy.find_source(request.source) == nullptr &&
-      impl.policy.require_configured_source) {
+  now = impl.clock(now);
+  const SourcePolicy* source = impl.policy.find_source(request.source);
+  if (source == nullptr && impl.policy.require_configured_source) {
     return reject(ReasonCode::RejectedUnknownSource, "source has no policy entry");
+  }
+  // A source that may not admit may not retire either.
+  if (source != nullptr && source->trust == SourceTrustState::Revoked) {
+    return reject(ReasonCode::RejectedSourceRevoked, "source is revoked");
+  }
+  if (source != nullptr && source->trust == SourceTrustState::Untrusted &&
+      impl.policy.refuse_untrusted_sources) {
+    return reject(ReasonCode::RejectedSourceUntrusted, "source is untrusted");
   }
   const DeviceIncarnationEntry* device_entry = impl.find_device(request.device.device);
   if (device_entry == nullptr) {
@@ -1304,7 +1396,6 @@ Outcome<RetirementOutcome> Registry::retire(const RetirementRequest& request, Ti
                                                    : request.reason;
   record.epoch = impl.epoch;
   record.policy_revision = impl.policy_revision_value;
-  const SourcePolicy* source = impl.policy.find_source(request.source);
   record.authority = source == nullptr ? AuthorityRank::None : source->authority;
 
   RetirementOutcome outcome;
@@ -1335,7 +1426,14 @@ Outcome<RetirementOutcome> Registry::retire(const RetirementRequest& request, Ti
 Outcome<IncarnationId> Registry::begin_device_incarnation(const DeviceIdentity& device, Tick now) {
   std::unique_lock lock(impl_->mutex);
   Impl& impl = *impl_;
-
+  now = impl.clock(now);
+  if (const ReasonCode fault = device_fault(device); fault != ReasonCode::Ok) {
+    return Outcome<IncarnationId>(Status::failure(fault, "device identity rejected"));
+  }
+  if (impl.next_incarnation == std::numeric_limits<std::uint64_t>::max()) {
+    return Outcome<IncarnationId>(Status::failure(ReasonCode::RejectedDeviceBudgetExhausted,
+                                                  "no incarnation is left to give out"));
+  }
   DeviceIncarnationEntry* entry = impl.find_device_mutable(device);
   if (entry == nullptr) {
     if (impl.incarnation_table.size() >= impl.policy.limits.max_devices) {
@@ -1371,6 +1469,10 @@ Outcome<IncarnationId> Registry::set_device_incarnation(const DeviceIdentity& de
                                                         IncarnationId incarnation, Tick now) {
   std::unique_lock lock(impl_->mutex);
   Impl& impl = *impl_;
+  now = impl.clock(now);
+  if (const ReasonCode fault = device_fault(device); fault != ReasonCode::Ok) {
+    return Outcome<IncarnationId>(Status::failure(fault, "device identity rejected"));
+  }
   if (incarnation.is_unset()) {
     return Outcome<IncarnationId>(
         Status::failure(ReasonCode::RejectedZeroIncarnation, "incarnation must be non-zero"));
@@ -1386,7 +1488,7 @@ Outcome<IncarnationId> Registry::set_device_incarnation(const DeviceIdentity& de
     created.current = incarnation;
     created.history.push_back(incarnation);
     impl.incarnation_table[device] = std::move(created);
-    if (impl.next_incarnation <= incarnation.value()) impl.next_incarnation = incarnation.value() + 1;
+    impl.note_incarnation(incarnation);
     impl.bump_policy_revision();
     impl.refresh_all_conflicts(now);
     return Outcome<IncarnationId>(incarnation);
@@ -1401,7 +1503,7 @@ Outcome<IncarnationId> Registry::set_device_incarnation(const DeviceIdentity& de
     entry->history.push_back(incarnation);
     std::sort(entry->history.begin(), entry->history.end());
   }
-  if (impl.next_incarnation <= incarnation.value()) impl.next_incarnation = incarnation.value() + 1;
+  impl.note_incarnation(incarnation);
   if (entry->current == incarnation) {
     return Outcome<IncarnationId>(incarnation);
   }
@@ -1424,6 +1526,7 @@ Outcome<IncarnationId> Registry::current_incarnation(const DeviceIdentity& devic
 Outcome<bool> Registry::revoke_source(const SourceId& source, Tick now) {
   std::unique_lock lock(impl_->mutex);
   Impl& impl = *impl_;
+  now = impl.clock(now);
   SourcePolicy* target = nullptr;
   for (auto& entry : impl.policy.sources) {
     if (entry.id == source) target = &entry;
@@ -1444,6 +1547,7 @@ Outcome<bool> Registry::revoke_source(const SourceId& source, Tick now) {
 Outcome<bool> Registry::restore_source(const SourceId& source, Tick now) {
   std::unique_lock lock(impl_->mutex);
   Impl& impl = *impl_;
+  now = impl.clock(now);
   SourcePolicy* target = nullptr;
   for (auto& entry : impl.policy.sources) {
     if (entry.id == source) target = &entry;
@@ -1465,6 +1569,7 @@ Outcome<bool> Registry::set_source_authority(const SourceId& source, AuthorityRa
                                              Tick now) {
   std::unique_lock lock(impl_->mutex);
   Impl& impl = *impl_;
+  now = impl.clock(now);
   SourcePolicy* target = nullptr;
   for (auto& entry : impl.policy.sources) {
     if (entry.id == source) target = &entry;
@@ -1477,9 +1582,9 @@ Outcome<bool> Registry::set_source_authority(const SourceId& source, AuthorityRa
     return Outcome<bool>::success(true, ReasonCode::AlreadyPresent);
   }
   target->authority = authority;
-  // Already admitted records keep the authority they were admitted under; new
-  // evidence carries the new authority. Re-ranking is therefore a live
-  // derivation, not a rewrite of history.
+  // Already admitted records keep the authority they were admitted under as
+  // history. Ranking uses what policy assigns now, so every group is re-ranked
+  // without rewriting a record.
   impl.bump_policy_revision();
   impl.refresh_all_conflicts(now);
   return Outcome<bool>::success(true, ReasonCode::AcceptedNew);
@@ -1488,6 +1593,7 @@ Outcome<bool> Registry::set_source_authority(const SourceId& source, AuthorityRa
 Outcome<SourcePolicy> Registry::upsert_source_policy(SourcePolicy policy, Tick now) {
   std::unique_lock lock(impl_->mutex);
   Impl& impl = *impl_;
+  now = impl.clock(now);
   if (policy.id.empty()) {
     return Outcome<SourcePolicy>(
         Status::failure(ReasonCode::RejectedMalformedName, "source id is empty"));
@@ -1519,7 +1625,7 @@ Outcome<ConflictResolution> Registry::resolve_conflict(const ConflictId& conflic
                                                        const SourceId& resolver, Tick now) {
   std::unique_lock lock(impl_->mutex);
   Impl& impl = *impl_;
-
+  now = impl.clock(now);
   const ConflictGroup* group = nullptr;
   for (const auto& candidate : impl.conflict_table) {
     if (candidate.id == conflict) group = &candidate;
@@ -1540,6 +1646,20 @@ Outcome<ConflictResolution> Registry::resolve_conflict(const ConflictId& conflic
   if (resolver_policy != nullptr && resolver_policy->trust != SourceTrustState::Trusted) {
     return Outcome<ConflictResolution>(
         Status::failure(ReasonCode::RejectedSourceUntrusted, "resolver is not trusted"));
+  }
+
+  if (resolver.empty()) {
+    return Outcome<ConflictResolution>(
+        Status::failure(ReasonCode::RejectedMalformedName, "resolver id is empty"));
+  }
+  if (impl.policy.limits.max_resolutions == 0) {
+    return Outcome<ConflictResolution>(Status::failure(
+        ReasonCode::RejectedHistoryBudgetExhausted, "no resolution can be retained"));
+  }
+  // The same act again is the same resolution, whenever it is repeated.
+  if (const ConflictResolution* existing = impl.find_resolution(conflict);
+      existing != nullptr && existing->chosen == chosen && existing->resolver == resolver) {
+    return Outcome<ConflictResolution>::success(*existing, ReasonCode::AlreadyPresent);
   }
 
   ConflictResolution resolution;
@@ -1607,8 +1727,20 @@ Outcome<bool> Registry::set_logical_tick(Tick now) {
 
 void Registry::set_limits(RegistryLimits limits) {
   std::unique_lock lock(impl_->mutex);
-  impl_->policy.limits = limits;
-  impl_->bump_policy_revision();
+  Impl& impl = *impl_;
+  impl.policy.limits = limits;
+  // The state always fits its own bounds: what is not current goes, and current
+  // evidence is never discarded, so the record bound stays above it.
+  std::vector<EvidenceId> evicted;
+  while (impl.total_records > impl.policy.limits.max_records) {
+    Impl::EvictionCandidate candidate;
+    if (!impl.pick_eviction_candidate(nullptr, nullptr, impl.logical_tick_value, candidate) ||
+        !impl.apply_eviction(candidate, impl.logical_tick_value, evicted)) {
+      impl.policy.limits.max_records = impl.total_records;
+    }
+  }
+  impl.trim_tombstones(nullptr);
+  impl.bump_policy_revision();
 }
 
 // --- Queries ----------------------------------------------------------------
@@ -1616,7 +1748,7 @@ void Registry::set_limits(RegistryLimits limits) {
 Outcome<QueryResult> Registry::query(const CapabilityQuery& request, Tick now) const {
   std::shared_lock lock(impl_->mutex);
   const Impl& impl = *impl_;
-
+  now = impl.clock(now);
   const DeviceIncarnationEntry* entry = impl.find_device(request.device.device);
   if (entry == nullptr) {
     return Outcome<QueryResult>(Status::failure(ReasonCode::UnknownDeviceNotRegistered,
@@ -1666,7 +1798,7 @@ Outcome<QueryResult> Registry::query(const CapabilityQuery& request, Tick now) c
     out.reason = fact.reason;
     out.observed_at = fact.record->evidence.observed_at;
     out.age = fact.age;
-    out.authority = fact.record->evidence.authority;
+    out.authority = fact.authority;
     out.generation = fact.record->evidence.generation;
     out.source_incarnation = fact.record->evidence.source_incarnation;
     out.capability_version = fact.record->evidence.capability_version;
@@ -1692,9 +1824,18 @@ Outcome<QueryResult> Registry::query(const CapabilityQuery& request, Tick now) c
   }
 
   if (derivation.disagrees) {
-    result.kind = DecisionKind::Conflicted;
     result.conflict = derivation.conflict;
-    reasons.push_back(ReasonCode::ConflictEqualAuthority);
+    // The identifier covers the live members, so a resolution that is found
+    // still names one of them.
+    const ConflictResolution* resolution = impl.find_resolution(*derivation.conflict);
+    if (resolution != nullptr) {
+      result.kind = DecisionKind::Compatible;
+      result.selected = resolution->chosen;
+      reasons.push_back(ReasonCode::ConflictResolvedByResolution);
+    } else {
+      result.kind = DecisionKind::Conflicted;
+      reasons.push_back(ReasonCode::ConflictEqualAuthority);
+    }
   } else if (!derivation.live.empty()) {
     result.kind = DecisionKind::Compatible;
     result.selected = derivation.live.front()->evidence.id();
@@ -1719,7 +1860,7 @@ Outcome<QueryResult> Registry::query(const CapabilityQuery& request, Tick now) c
 CompatibilityDecision Registry::evaluate(const CapabilityRequirement& requirement, Tick now) {
   std::unique_lock lock(impl_->mutex);
   Impl& impl = *impl_;
-
+  now = impl.clock(now);
   CompatibilityDecision decision;
   decision.device = requirement.device;
   decision.capability = requirement.capability;
@@ -1737,6 +1878,16 @@ CompatibilityDecision Registry::evaluate(const CapabilityRequirement& requiremen
     impl.push_decision(decision);
     ++impl.counters.decisions_emitted;
   };
+
+  if (requirement.required_features.size() > impl.policy.limits.max_required_features ||
+      requirement.required_limits.size() > impl.policy.limits.max_limits_per_requirement) {
+    decision.reasons.push_back(
+        requirement.required_features.size() > impl.policy.limits.max_required_features
+            ? ReasonCode::RejectedFeatureBudgetExceeded
+            : ReasonCode::RejectedLimitBudgetExceeded);
+    finish();
+    return decision;
+  }
 
   const DeviceIncarnationEntry* entry = impl.find_device(requirement.device.device);
   if (entry == nullptr) {
@@ -1756,7 +1907,7 @@ CompatibilityDecision Registry::evaluate(const CapabilityRequirement& requiremen
     out.reason = fact.reason;
     out.observed_at = fact.record->evidence.observed_at;
     out.age = fact.age;
-    out.authority = fact.record->evidence.authority;
+    out.authority = fact.authority;
     out.generation = fact.record->evidence.generation;
     out.source_incarnation = fact.record->evidence.source_incarnation;
     out.capability_version = fact.record->evidence.capability_version;
@@ -1837,7 +1988,7 @@ CompatibilityDecision Registry::evaluate(const CapabilityRequirement& requiremen
   }
 
   decision.selected = selected->evidence.id();
-  decision.selected_authority = selected->evidence.authority;
+  decision.selected_authority = derivation.live_authority;
   const detail::ComparisonResult comparison =
       detail::compare_requirement(requirement, selected->evidence);
   decision.kind = comparison.kind;
@@ -1886,6 +2037,7 @@ Outcome<ConflictGroup> Registry::conflict_for(const DeviceIncarnationRef& device
                                               CapabilityKind kind, Tick now) const {
   std::shared_lock lock(impl_->mutex);
   const Impl& impl = *impl_;
+  now = impl.clock(now);
   const Impl::Derivation derivation = impl.derive(device, kind, now, Tick{});
   if (!derivation.disagrees || !derivation.conflict.has_value()) {
     return Outcome<ConflictGroup>(Status::failure(ReasonCode::ConflictUnresolved,
@@ -1956,7 +2108,7 @@ std::vector<ConflictGroup> Registry::conflict_groups() const {
 RegistryStats Registry::stats(Tick now) const {
   std::shared_lock lock(impl_->mutex);
   const Impl& impl = *impl_;
-
+  now = impl.clock(now);
   RegistryStats result;
   result.devices = impl.incarnation_table.size();
   for (const auto& [device, entry] : impl.incarnation_table) {
@@ -2054,7 +2206,11 @@ Outcome<RecoverySummary> Registry::adopt_state(RegistryState state, Tick now) {
   summary.snapshot_generation = state.store_generation.value();
 
   Tick highest_observed{};
+  // The new boot is later than every boot the state knows of. A record stamped
+  // with a later one than the state itself would be current otherwise.
+  BootEpoch latest_boot = state.boot_epoch;
   for (const auto& record : state.records) {
+    if (record.evidence.boot_at_ingest > latest_boot) latest_boot = record.evidence.boot_at_ingest;
     if (record.evidence.observed_at > highest_observed) {
       highest_observed = record.evidence.observed_at;
     }
@@ -2068,7 +2224,7 @@ Outcome<RecoverySummary> Registry::adopt_state(RegistryState state, Tick now) {
   impl.adopt(std::move(state));
   if (!state_carries_policy) impl.policy = configured;
   impl.rule_generation_value = impl.policy.rule_generation;
-  impl.boot_epoch_value = BootEpoch(summary.previous_boot_epoch.value() + 1);
+  impl.boot_epoch_value = BootEpoch(latest_boot.value() + 1);
   impl.bump_policy_revision();
 
   Tick resume = impl.logical_tick_value;

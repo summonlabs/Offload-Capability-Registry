@@ -324,10 +324,10 @@ class Parser {
             reason_ = ReasonCode::RejectedMalformedDocument;
             return false;
         }
-        if (out.size() > limits_.max_string_bytes) {
-          reason_ = ReasonCode::RejectedOversizedInput;
-          return false;
-        }
+      }
+      if (out.size() > limits_.max_string_bytes) {
+        reason_ = ReasonCode::RejectedOversizedInput;
+        return false;
       }
     }
   }

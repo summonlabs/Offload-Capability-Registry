@@ -12,6 +12,7 @@
 #include <string_view>
 #include <vector>
 
+#include "ocreg/checked.hpp"
 #include "ocreg/json.hpp"
 #include "ocreg/registry.hpp"
 
@@ -86,7 +87,10 @@ inline void print_error(ReasonCode reason, const std::string& detail) {
   std::uint64_t value = 0;
   for (const char c : text) {
     if (c < '0' || c > '9') return 0;
-    value = value * 10u + static_cast<std::uint64_t>(c - '0');
+    if (!checked_mul<std::uint64_t>(value, 10u, value) ||
+        !checked_add<std::uint64_t>(value, static_cast<std::uint64_t>(c - '0'), value)) {
+      return 0;
+    }
   }
   ok = true;
   return value;

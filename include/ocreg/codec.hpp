@@ -103,6 +103,9 @@ class Reader {
     return position_ <= data_.size() ? data_.size() - position_ : 0;
   }
   [[nodiscard]] bool at_end() const noexcept { return position_ == data_.size(); }
+  // Every element takes at least one byte, so a declared count above what is
+  // left is a truncated input. Asked before room is made for the elements.
+  [[nodiscard]] bool holds(std::size_t elements) noexcept { return require(elements); }
 
   [[nodiscard]] std::uint8_t u8() noexcept;
   [[nodiscard]] std::uint16_t u16() noexcept;

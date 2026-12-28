@@ -29,6 +29,8 @@ void ensure_initialised();
                                         std::size_t backlog, bool reuse_address,
                                         std::uint16_t& bound_port);
 
+// TransportClosed when this one connection was lost, TransportUnavailable when
+// the listener itself will never accept again.
 [[nodiscard]] Outcome<Socket> accept_one(Socket listener);
 
 // Blocking reads and writes. There is no timeout: a socket either produces
@@ -36,8 +38,16 @@ void ensure_initialised();
 [[nodiscard]] IoResult recv_exact(Socket socket, std::span<std::uint8_t> buffer);
 [[nodiscard]] bool send_all(Socket socket, std::span<const std::uint8_t> buffer);
 
-// Unblocks any thread blocked in recv_exact for this socket.
 void shutdown_both(Socket socket);
+
+// Unblocks every thread that waits on this socket. The handle stays valid until
+// its owner closes it.
+void interrupt(Socket socket);
+
+// Ends the stream towards the peer and takes what it still sends, up to a bound,
+// until it closes. Closing with unread bytes would reset the connection and
+// could take the last reply with it.
+void finish_and_drain(Socket socket);
 void close_socket(Socket socket) noexcept;
 
 void set_no_delay(Socket socket) noexcept;

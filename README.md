@@ -67,7 +67,7 @@ validation.
     include/ocreg/          public headers (installed)
     src/                    library implementation
     tools/                  ocreg_cli, ocreg_service, ocreg_crash_helper
-    tests/                  eight ctest targets, no timeouts anywhere
+    tests/                  fourteen ctest targets, no timeouts anywhere
     benchmarks/             three benchmarks that assert completed work
     examples/downstream/    independent find_package consumer
 
@@ -256,6 +256,11 @@ changed.
 * Recovery classifies what it found and accounts for every byte it refused:
   clean open, journal replayed, torn tail truncated, trailing corruption
   dropped, rebuilt from snapshot, or refused.
+* Only the end of a journal is ever cut. Damage with an intact commit behind it,
+  a journal of another format or catalog generation, and an entry above the
+  configured bounds are refused, and a refused store keeps every byte it has.
+* A commit is read back once before it is written, and a commit that the next
+  open would ignore, because the store holds a later generation, is refused.
 * **Conservative restart is the default.** Every record loaded from a store is
   fenced until its source re-attests under the new boot epoch, because the
   registry cannot know whether a device is still present. Sources whose policy
@@ -377,7 +382,7 @@ source, includes only installed headers, and builds with its own strict flags:
 
 ## Testing
 
-Eight ctest targets, none of which uses a timeout. Every wait in the suite
+Fourteen ctest targets, none of which uses a timeout. Every wait in the suite
 synchronises on completed work, a joined thread, end-of-stream or a protocol
 exchange; a hang would be a defect rather than something to bound.
 
@@ -391,6 +396,7 @@ exchange; a hang would be a defect rather than something to bound.
 | `ocreg_test_property` | Seeded randomized invariants, differential delivery order, random documents, mutation fuzzing, unit conversion properties |
 | `ocreg_test_concurrency` | Concurrent ingest against a serial reference, queries during ingest, many clients, shutdown with work in flight, repeated start and stop |
 | `ocreg_test_process` | Independent `ocreg_service` processes over loopback TCP, restart across processes, hard kill at every durable boundary, CLI behaviour |
+| `test_contract_<subject>` | One program for each of `model`, `registry`, `persistence`, `export`, `transport` and `tool`; every case states one sentence of the contract, and `--case NAME` runs one |
 
 ### Proof obligations and where they are demonstrated
 

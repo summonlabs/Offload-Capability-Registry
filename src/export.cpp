@@ -10,6 +10,9 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
+#include <iterator>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -26,7 +29,6 @@ namespace {
 
 constexpr std::string_view kFormatName = "ocreg.canonical-state";
 
-[[nodiscard]] JsonValue json_of(const Name& value) { return JsonValue::string(value.str()); }
 
 template <class Tag>
 [[nodiscard]] JsonValue json_of(NameId<Tag> value) {
@@ -254,7 +256,34 @@ template <class Tag>
   return object;
 }
 
+// A document holds signed 64-bit integers and the registry never writes a
+// negative one, so a negative integer is a value above that range.
+[[nodiscard]] bool out_of_range(const JsonValue& value) {
+  if (value.is_integer()) return value.as_integer() < 0;
+  for (const auto& item : value.as_array()) {
+    if (out_of_range(item)) return true;
+  }
+  for (const auto& member : value.as_object()) {
+    if (out_of_range(member.second)) return true;
+  }
+  return false;
+}
+
 // --- Parsing helpers --------------------------------------------------------
+
+// A member nobody knows is refused: ignoring a misspelled requirement would
+// answer another question than the one that was asked.
+[[nodiscard]] bool only_members(const JsonValue& object,
+                                std::initializer_list<std::string_view> known,
+                                ReasonCode& reason) {
+  for (const auto& member : object.as_object()) {
+    if (std::find(known.begin(), known.end(), std::string_view(member.first)) == known.end()) {
+      reason = ReasonCode::RejectedUnexpectedField;
+      return false;
+    }
+  }
+  return true;
+}
 
 [[nodiscard]] bool value_missing(const JsonValue& object, std::string_view key) noexcept {
   return object.find(key) == nullptr;
@@ -392,6 +421,7 @@ template <class Enum, class Parse>
     reason = ReasonCode::RejectedMalformedDocument;
     return false;
   }
+  if (!only_members(value, {"provider", "model", "unit_index", "serial"}, reason)) return false;
   if (!read_name_id(value, "provider", out.provider, reason)) return false;
   if (!read_name_id(value, "model", out.model, reason)) return false;
   std::int64_t unit_index = 0;
@@ -944,6 +974,10 @@ template <class Enum, class Parse>
     reason = ReasonCode::RejectedMalformedDocument;
     return false;
   }
+  if (!only_members(value, {"id", "kind", "authority", "trust", "max_age", "durable_across_boot"},
+                    reason)) {
+    return false;
+  }
   if (!read_name_id(value, "id", out.id, reason)) return false;
   if (!read_enum(value, "kind", out.kind, reason, parse_source_kind)) return false;
   if (!read_enum(value, "authority", out.authority, reason, parse_authority_rank)) return false;
@@ -989,6 +1023,34 @@ template <class Enum, class Parse>
   return true;
 }
 
+// The root of a policy or requirement document: the format it names, when it
+// names one, and the node that carries the content.
+[[nodiscard]] bool read_root(const JsonValue& root, std::string_view format, std::string_view member,
+                             const JsonValue*& node, ReasonCode& reason) {
+  if (!value_missing(root, "format")) {
+    std::string text;
+    if (!read_string(root, "format", text, reason)) return false;
+    if (text != format) {
+      reason = ReasonCode::StoreSemanticMismatch;
+      return false;
+    }
+  }
+  if (!value_missing(root, "format_version")) {
+    std::int64_t version = 0;
+    if (!read_integer(root, "format_version", version, reason)) return false;
+    if (version != static_cast<std::int64_t>(kExportFormatVersion)) {
+      reason = ReasonCode::StoreVersionIncompatible;
+      return false;
+    }
+  }
+  const JsonValue* nested = root.find(member);
+  if (nested != nullptr && !only_members(root, {"format", "format_version", member}, reason)) {
+    return false;
+  }
+  node = nested != nullptr ? nested : &root;
+  return true;
+}
+
 }  // namespace
 
 Outcome<ExportResult> export_registry(const Registry& registry, const ExportOptions& options,
@@ -1015,10 +1077,32 @@ Outcome<ExportResult> export_registry(const Registry& registry, const ExportOpti
   document.set("next_incarnation", JsonValue::integer(static_cast<std::int64_t>(state.next_incarnation)));
 
   ExportResult result;
-  bool truncated = false;
+  // Whatever is left out, by a bound or on request, makes the document partial,
+  // and a partial document says so.
+  bool truncated = !options.include_policy;
 
   if (options.include_policy) {
     document.set("policy", json_of(state.policy));
+  }
+
+  // The current view leaves out what the state itself says is history.
+  std::set<EvidenceId> history;
+  if (!options.include_history) {
+    const Registry view(state.policy, state);
+    std::set<std::pair<DeviceIncarnationRef, CapabilityKind>> groups;
+    for (const auto& record : state.records) {
+      groups.emplace(record.evidence.key.device, record.evidence.key.kind);
+    }
+    for (const auto& [device, kind] : groups) {
+      const auto answer = view.query(CapabilityQuery{device, kind, Tick{}, true}, now);
+      if (!answer.ok()) continue;
+      for (const auto& fact : answer.value().facts) {
+        if (fact.state == EvidenceState::Superseded || fact.state == EvidenceState::Outranked ||
+            fact.state == EvidenceState::Retired) {
+          history.insert(fact.id);
+        }
+      }
+    }
   }
 
   JsonValue devices = JsonValue::array();
@@ -1027,11 +1111,10 @@ Outcome<ExportResult> export_registry(const Registry& registry, const ExportOpti
 
   JsonValue evidence = JsonValue::array();
   for (const auto& record : state.records) {
-    if (!options.include_rejected && record.lifecycle == EvidenceLifecycle::Rejected) continue;
-    if (record.lifecycle != EvidenceLifecycle::Rejected) {
-      // Superseded and outranked records are history; drop them only when the
-      // caller explicitly asked for the current view.
-      if (!options.include_history && record.lifecycle != EvidenceLifecycle::Admitted) continue;
+    if ((!options.include_rejected && record.lifecycle == EvidenceLifecycle::Rejected) ||
+        history.contains(record.evidence.id())) {
+      truncated = true;
+      continue;
     }
     if (result.records_written >= options.max_records) {
       truncated = true;
@@ -1060,6 +1143,8 @@ Outcome<ExportResult> export_registry(const Registry& registry, const ExportOpti
   if (options.include_evictions) {
     for (const auto& entry : state.evictions) evictions.push(json_of(entry));
     result.evictions_written = state.evictions.size();
+  } else if (!state.evictions.empty()) {
+    truncated = true;
   }
   document.set("evictions", std::move(evictions));
 
@@ -1076,6 +1161,11 @@ Outcome<ExportResult> export_registry(const Registry& registry, const ExportOpti
   }
   document.set("notes", std::move(notes));
 
+  if (out_of_range(document)) {
+    return Outcome<ExportResult>(
+        Status::failure(ReasonCode::RejectedOversizedInput,
+                        "the state holds a value above the integer range of the document"));
+  }
   result.document = document.dump(options.pretty);
   if (result.document.size() > options.max_bytes) {
     return Outcome<ExportResult>(Status::failure(ReasonCode::RejectedOversizedInput,
@@ -1087,7 +1177,11 @@ Outcome<ExportResult> export_registry(const Registry& registry, const ExportOpti
 }
 
 Outcome<ImportResult> import_document(std::string_view document) {
-  const auto parsed = JsonValue::parse(document, JsonLimits{});
+  // Whatever export_registry() writes within its own bounds can be read back.
+  JsonLimits bounds;
+  bounds.max_bytes = ExportOptions{}.max_bytes;
+  bounds.max_items = bounds.max_bytes / 16u;
+  const auto parsed = JsonValue::parse(document, bounds);
   if (!parsed.ok()) {
     return Outcome<ImportResult>(parsed.status());
   }
@@ -1427,15 +1521,22 @@ Outcome<RegistryPolicy> parse_policy_document(std::string_view document) {
     return Outcome<RegistryPolicy>(Status::failure(ReasonCode::RejectedMalformedDocument,
                                                    "policy document root must be an object"));
   }
-  const JsonValue* nested = policy->find("policy");
-  if (nested != nullptr) {
-    if (!nested->is_object()) {
-      return Outcome<RegistryPolicy>(Status::failure(ReasonCode::RejectedMalformedDocument,
-                                                     "policy member must be an object"));
-    }
-    policy = nested;
-  }
   ReasonCode reason = ReasonCode::Ok;
+  if (!read_root(*policy, "ocreg.policy", "policy", policy, reason)) {
+    return Outcome<RegistryPolicy>(Status::failure(reason, "policy document root rejected"));
+  }
+  if (!policy->is_object()) {
+    return Outcome<RegistryPolicy>(Status::failure(ReasonCode::RejectedMalformedDocument,
+                                                   "policy member must be an object"));
+  }
+  if (!only_members(*policy,
+                    {"format", "format_version", "sources", "require_configured_source",
+                     "refuse_untrusted_sources", "boot_policy", "clock_mode", "retention_horizon",
+                     "max_future_skew", "default_max_age", "limits", "rule_generation",
+                     "policy_name"},
+                    reason)) {
+    return Outcome<RegistryPolicy>(Status::failure(reason, "policy has an unknown member"));
+  }
   RegistryPolicy result;
   const JsonValue* sources = policy->find("sources");
   if (sources == nullptr || !sources->is_array()) {
@@ -1527,6 +1628,13 @@ Outcome<RegistryPolicy> parse_policy_document(std::string_view document) {
         {"max_limits_per_requirement", &result.limits.max_limits_per_requirement},
         {"max_required_features", &result.limits.max_required_features},
     };
+    for (const auto& member : limits->as_object()) {
+      if (std::none_of(std::begin(fields), std::end(fields),
+                       [&member](const LimitField& field) { return member.first == field.key; })) {
+        return Outcome<RegistryPolicy>(
+            Status::failure(ReasonCode::RejectedUnexpectedField, "limits have an unknown member"));
+      }
+    }
     for (const auto& field : fields) {
       std::int64_t raw = 0;
       if (!read_integer(*limits, field.key, raw, reason, false)) {
@@ -1550,13 +1658,25 @@ Outcome<CapabilityRequirement> parse_requirement_document(std::string_view docum
     return Outcome<CapabilityRequirement>(Status::failure(ReasonCode::RejectedMalformedDocument,
                                                           "requirement root must be an object"));
   }
-  const JsonValue* nested = parsed.value().find("requirement");
-  const JsonValue& node = nested != nullptr ? *nested : parsed.value();
+  ReasonCode reason = ReasonCode::Ok;
+  const JsonValue* content = nullptr;
+  if (!read_root(parsed.value(), "ocreg.requirement", "requirement", content, reason)) {
+    return Outcome<CapabilityRequirement>(Status::failure(reason, "requirement root rejected"));
+  }
+  const JsonValue& node = *content;
   if (!node.is_object()) {
     return Outcome<CapabilityRequirement>(Status::failure(ReasonCode::RejectedMalformedDocument,
                                                           "requirement must be an object"));
   }
-  ReasonCode reason = ReasonCode::Ok;
+  if (!only_members(node,
+                    {"format", "format_version", "device", "capability_kind", "version",
+                     "required_features", "required_limits", "minimum_firmware_version",
+                     "minimum_firmware_generation", "minimum_runtime_version",
+                     "minimum_runtime_generation", "max_evidence_age"},
+                    reason)) {
+    return Outcome<CapabilityRequirement>(
+        Status::failure(reason, "requirement has an unknown member"));
+  }
   CapabilityRequirement requirement;
   const JsonValue* device = node.find("device");
   if (device == nullptr) {
@@ -1573,6 +1693,9 @@ Outcome<CapabilityRequirement> parse_requirement_document(std::string_view docum
   if (version == nullptr || !version->is_object()) {
     return Outcome<CapabilityRequirement>(
         Status::failure(ReasonCode::RejectedMissingField, "requirement version is required"));
+  }
+  if (!only_members(*version, {"minimum", "maximum_exclusive"}, reason)) {
+    return Outcome<CapabilityRequirement>(Status::failure(reason, "version has an unknown member"));
   }
   if (!read_semver(*version, "minimum", requirement.version.minimum, reason)) {
     return Outcome<CapabilityRequirement>(Status::failure(reason, "minimum version rejected"));
@@ -1606,6 +1729,10 @@ Outcome<CapabilityRequirement> parse_requirement_document(std::string_view docum
       if (!item.is_object()) {
         return Outcome<CapabilityRequirement>(
             Status::failure(ReasonCode::RejectedMalformedLimit, "limit entry must be an object"));
+      }
+      if (!only_members(item, {"code", "unit", "value"}, reason)) {
+        return Outcome<CapabilityRequirement>(
+            Status::failure(reason, "limit entry has an unknown member"));
       }
       LimitRequirement entry;
       std::string code_text;

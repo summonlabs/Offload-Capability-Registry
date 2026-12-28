@@ -38,11 +38,15 @@ namespace {
     return Outcome<std::vector<std::uint8_t>>(
         Status::failure(ReasonCode::ProtocolSequenceViolation, "reply is not a response"));
   }
-  if (header.request_id != request.request_id) {
+  // A frame that was refused before the server could read it is answered without
+  // its identifier; requests count from one.
+  const bool refused = header.request_id == 0 &&
+                       (header.flags & static_cast<std::uint16_t>(FrameFlags::Failure)) != 0;
+  if (!refused && header.request_id != request.request_id) {
     return Outcome<std::vector<std::uint8_t>>(
         Status::failure(ReasonCode::ProtocolSequenceViolation, "reply carries another request id"));
   }
-  if (!(header.opcode == request.opcode)) {
+  if (!refused && !(header.opcode == request.opcode)) {
     return Outcome<std::vector<std::uint8_t>>(
         Status::failure(ReasonCode::ProtocolSequenceViolation, "reply carries another opcode"));
   }
@@ -72,6 +76,13 @@ struct Client::Impl {
   std::size_t max_frame_payload = kMaxFramePayload;
   std::uint64_t next_request_id = 1;
   std::mutex mutex{};
+
+  // After a failed exchange the stream may stand in the middle of a frame, and
+  // whatever is read next would answer another request.
+  void close() noexcept {
+    net::close_socket(socket);
+    socket = net::kInvalidSocket;
+  }
 };
 
 Client::Client(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -99,7 +110,10 @@ Outcome<std::unique_ptr<Client>> Client::connect(const ClientOptions& options) {
 
 Outcome<std::vector<std::uint8_t>> Client::call(OpCode opcode,
                                                 std::span<const std::uint8_t> payload) {
-  if (!impl_ || impl_->socket == net::kInvalidSocket) {
+  // One request is in flight per client object at a time; the mutex makes a
+  // shared client safe without interleaving frames on the stream.
+  std::lock_guard<std::mutex> guard(impl_->mutex);
+  if (impl_->socket == net::kInvalidSocket) {
     return Outcome<std::vector<std::uint8_t>>(
         Status::failure(ReasonCode::TransportClosed, "client is not connected"));
   }
@@ -107,10 +121,6 @@ Outcome<std::vector<std::uint8_t>> Client::call(OpCode opcode,
     return Outcome<std::vector<std::uint8_t>>(
         Status::failure(ReasonCode::ProtocolFrameTooLarge, "request payload exceeds the bound"));
   }
-  // One request is in flight per client object at a time; the mutex makes a
-  // shared client safe without interleaving frames on the stream.
-  std::lock_guard<std::mutex> guard(impl_->mutex);
-
   Frame request;
   request.header.opcode = opcode;
   request.header.flags = 0;
@@ -123,21 +133,28 @@ Outcome<std::vector<std::uint8_t>> Client::call(OpCode opcode,
         Status::failure(ReasonCode::ProtocolFrameMalformed, "request frame is not representable"));
   }
   if (!net::send_all(impl_->socket, bytes)) {
+    impl_->close();
     return Outcome<std::vector<std::uint8_t>>(
         Status::failure(ReasonCode::TransportClosed, "request could not be sent"));
   }
 
   auto reply = read_frame(impl_->socket, impl_->max_frame_payload, request.header);
-  if (!reply.ok()) return reply;
+  if (!reply.ok()) {
+    impl_->close();
+    return reply;
+  }
 
   Reader reader(std::span<const std::uint8_t>(reply.value().data(), reply.value().size()));
   ResponseEnvelope envelope;
   if (!decode(reader, envelope) || !reader.at_end()) {
+    impl_->close();
     return Outcome<std::vector<std::uint8_t>>(Status::failure(
         reader.ok() ? ReasonCode::ProtocolFrameMalformed : reader.failure(),
         "response envelope rejected"));
   }
-  if (is_failure(envelope.reason)) {
+  // Only a request that was not processed comes back without a body. A refusal
+  // of the registry with a body is an outcome like any other.
+  if (envelope.body.empty()) {
     return Outcome<std::vector<std::uint8_t>>(Status::failure(envelope.reason, envelope.detail));
   }
   return Outcome<std::vector<std::uint8_t>>(std::move(envelope.body));
@@ -165,6 +182,16 @@ template <class Request>
   return writer.buffer();
 }
 
+// The tick of the caller travels behind the request when it is another one than
+// the request names itself.
+template <class Request>
+[[nodiscard]] std::vector<std::uint8_t> encode_request(const Request& request, Tick named, Tick now) {
+  Writer writer;
+  encode(writer, request);
+  if (now != named) writer.strong(now);
+  return writer.buffer();
+}
+
 }  // namespace
 
 Outcome<BoolResponse> Client::ping(Tick now) {
@@ -180,15 +207,15 @@ Outcome<RegistryStats> Client::stats(Tick now) {
 }
 
 Outcome<AdmissionOutcome> Client::admit(const AdmissionRequest& request, Tick now) {
-  (void)now;
-  return decode_body<AdmissionOutcome>(call(OpCode::Admit, encode_request(request)),
+  return decode_body<AdmissionOutcome>(
+      call(OpCode::Admit, encode_request(request, request.observed_at, now)),
                                        [](Reader& r, AdmissionOutcome& v) { return decode(r, v); },
                                        ReasonCode::ProtocolFrameMalformed);
 }
 
 Outcome<RetirementOutcome> Client::retire(const RetirementRequest& request, Tick now) {
-  (void)now;
-  return decode_body<RetirementOutcome>(call(OpCode::Retire, encode_request(request)),
+  return decode_body<RetirementOutcome>(
+      call(OpCode::Retire, encode_request(request, request.retired_at, now)),
                                         [](Reader& r, RetirementOutcome& v) { return decode(r, v); },
                                         ReasonCode::ProtocolFrameMalformed);
 }

@@ -22,7 +22,6 @@ using namespace ocreg::test;
 
 namespace {
 
-[[nodiscard]] std::string quote(const std::filesystem::path& path) { return path.string(); }
 
 [[nodiscard]] std::uint16_t parse_port_line(const std::string& line) {
   if (line.rfind("PORT ", 0) != 0) return 0;

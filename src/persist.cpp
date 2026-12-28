@@ -18,6 +18,7 @@
 #if defined(_WIN32)
 #include <io.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -59,9 +60,11 @@ class FileHandle {
     }
   }
 
+  // Hands everything written so far to the system. A write that fails only here
+  // is a failed write.
+  [[nodiscard]] bool flush() { return file_ != nullptr && std::fflush(file_) == 0; }
   [[nodiscard]] bool sync() {
-    if (file_ == nullptr) return false;
-    if (std::fflush(file_) != 0) return false;
+    if (!flush()) return false;
 #if defined(_WIN32)
     return _commit(_fileno(file_)) == 0;
 #else
@@ -85,6 +88,28 @@ class FileHandle {
     return Outcome<FileHandle>(Status::failure(ReasonCode::StoreReadFailed, path));
   }
   return Outcome<FileHandle>(FileHandle(file, path));
+}
+
+// A file that was created or renamed is durable once its directory is.
+[[nodiscard]] bool sync_directory(const std::string& path) {
+#if defined(_WIN32)
+  (void)path;
+  return true;
+#else
+  const std::filesystem::path parent = std::filesystem::path(path).parent_path();
+  const int directory = ::open(parent.empty() ? "." : parent.c_str(), O_RDONLY);
+  if (directory < 0) return false;
+  const bool synchronised = ::fsync(directory) == 0;
+  return ::close(directory) == 0 && synchronised;
+#endif
+}
+
+// The generation of the catalog and of the reason table, in the last word of a
+// journal frame. Zero means that the frame does not say: older frames do not.
+[[nodiscard]] std::uint32_t semantic_fingerprint() {
+  const std::uint32_t value = catalog_fingerprint() ^ ((reason_table_fingerprint() << 1) |
+                                                       (reason_table_fingerprint() >> 31));
+  return value == 0 ? 1u : value;
 }
 
 // --- Little helpers for fixed-width writes into a byte vector ----------------
@@ -321,11 +346,33 @@ struct JournalScan {
   std::uint64_t bytes_discarded = 0;
   bool truncated_tail = false;
   bool corrupt = false;
+  // The journal is no journal of this build, or the damage is not at its end:
+  // committed entries would be lost by cutting it. It is left as it is.
+  bool refused = false;
+  std::uint64_t last_sequence = 0;
+  std::uint64_t last_generation = 0;
   ReasonCode reason = ReasonCode::Ok;
   std::vector<std::uint8_t> last_snapshot_payload{};
   std::uint64_t last_snapshot_generation = 0;
   std::vector<ReasonCode> notes{};
 };
+
+// True when an intact entry begins somewhere behind 'from'.
+[[nodiscard]] bool intact_entry_follows(const std::vector<std::uint8_t>& data, std::size_t from) {
+  for (std::size_t at = from + 1; at + kJournalHeaderSize + kJournalTrailerSize <= data.size(); ++at) {
+    if (get_u32(data.data() + at) != kJournalMagic) continue;
+    JournalHeader header;
+    ReasonCode ignored = ReasonCode::Ok;
+    if (!parse_journal_header(data.data() + at, header, ignored)) continue;
+    const std::size_t payload = at + kJournalHeaderSize;
+    if (data.size() - payload < header.payload_len + std::size_t{kJournalTrailerSize}) continue;
+    if (Digest256::of(std::span<const std::uint8_t>(data.data() + payload, header.payload_len)) ==
+        header.payload_digest) {
+      return true;
+    }
+  }
+  return false;
+}
 
 void scan_journal(const std::vector<std::uint8_t>& data, const StoreLimits& limits,
                   JournalScan& scan) {
@@ -344,12 +391,17 @@ void scan_journal(const std::vector<std::uint8_t>& data, const StoreLimits& limi
     if (!parse_journal_header(data.data() + position, header, header_reason)) {
       scan.corrupt = true;
       scan.reason = header_reason;
+      scan.refused = header_reason == ReasonCode::StoreVersionIncompatible;
       scan.bytes_discarded += remaining;
       break;
     }
     ++scan.entries_seen;
-    if (header.payload_len > limits.max_journal_entry_bytes) {
+    // The header is intact, so the entry is one that was committed under larger
+    // bounds than these.
+    if (header.payload_len > limits.max_journal_entry_bytes ||
+        scan.entries_seen > limits.max_replay_entries) {
       scan.corrupt = true;
+      scan.refused = true;
       scan.reason = ReasonCode::StoreOversized;
       scan.bytes_discarded += remaining;
       break;
@@ -374,6 +426,14 @@ void scan_journal(const std::vector<std::uint8_t>& data, const StoreLimits& limi
     if (!(Digest256::of(payload_span) == header.payload_digest)) {
       scan.corrupt = true;
       scan.reason = ReasonCode::StorePayloadCorrupt;
+      scan.bytes_discarded += remaining;
+      break;
+    }
+    const std::uint32_t semantics = get_u32(trailer + 4);
+    if (semantics != 0 && semantics != semantic_fingerprint()) {
+      scan.corrupt = true;
+      scan.refused = true;
+      scan.reason = ReasonCode::StoreSemanticMismatch;
       scan.bytes_discarded += remaining;
       break;
     }
@@ -406,6 +466,14 @@ void scan_journal(const std::vector<std::uint8_t>& data, const StoreLimits& limi
   scan.entries_dropped = scan.entries_seen > scan.entries_valid
                              ? scan.entries_seen - scan.entries_valid
                              : 0;
+  scan.last_sequence = previous_sequence;
+  scan.last_generation = previous_generation;
+  if (!scan.refused && (scan.corrupt || scan.truncated_tail) &&
+      intact_entry_follows(data, position)) {
+    scan.corrupt = true;
+    scan.refused = true;
+    scan.reason = ReasonCode::StoreJournalCorrupt;
+  }
   if (!scan.corrupt && !scan.truncated_tail) scan.reason = ReasonCode::RecoveryCleanOpen;
 }
 
@@ -420,7 +488,11 @@ void scan_journal(const std::vector<std::uint8_t>& data, const StoreLimits& limi
   }
   error.clear();
   std::filesystem::resize_file(path, 0, error);
-  return !error;
+  if (error) return false;
+  // Entries that came back after a power loss would hide the snapshot that
+  // replaced them.
+  auto handle = open_file(path, "ab");
+  return handle.ok() && handle.value().sync();
 }
 
 }  // namespace
@@ -447,8 +519,99 @@ struct Store::Impl {
   std::uint64_t entry_count = 0;
   std::uint64_t journal_size = 0;
   std::uint64_t written = 0;
+  // The newest generation of the journal and the snapshot. A commit below it
+  // would be ignored by the next open.
   StoreGeneration generation{};
+  StoreGeneration journal_generation{};
+  bool tail_pending = false;                      // bytes behind journal_size
+  ReasonCode journal_fault = ReasonCode::Ok;      // why nothing may be appended
+
+  // Learns where the store on disk stands: sequence numbers and generations go
+  // on where the last writer, this one or another process, left them.
+  void inspect() {
+    journal_size = 0;
+    entry_count = 0;
+    sequence = 0;
+    generation = StoreGeneration{};
+    journal_generation = StoreGeneration{};
+    tail_pending = false;
+    journal_fault = ReasonCode::Ok;
+    std::error_code error;
+    if (std::filesystem::exists(options.base_path, error) && !error) {
+      auto handle = open_file(options.base_path, "rb");
+      std::vector<std::uint8_t> bytes(kSnapshotHeaderSize);
+      SnapshotHeader header;
+      ReasonCode ignored = ReasonCode::Ok;
+      if (handle.ok() &&
+          std::fread(bytes.data(), 1, bytes.size(), handle.value().get()) == bytes.size() &&
+          parse_header(bytes, header, ignored)) {
+        generation = StoreGeneration(header.store_generation);
+      }
+    }
+    error.clear();
+    const std::string journal_file = journal_path(options.base_path);
+    if (!std::filesystem::exists(journal_file, error) || error) return;
+    auto bytes = read_whole_file(journal_file, options.limits.max_journal_bytes + kJournalHeaderSize);
+    if (!bytes.ok()) {
+      const auto size = std::filesystem::file_size(journal_file, error);
+      journal_size = error ? 0 : size;
+      journal_fault = bytes.reason();
+      return;
+    }
+    JournalScan scan;
+    scan_journal(bytes.value(), options.limits, scan);
+    if (scan.refused) journal_fault = scan.reason;
+    journal_size = scan.valid_bytes;
+    tail_pending = bytes.value().size() > scan.valid_bytes;
+    entry_count = scan.entries_valid;
+    sequence = scan.last_sequence;
+    journal_generation = StoreGeneration(scan.last_generation);
+    if (journal_generation > generation) generation = journal_generation;
+  }
+
+  // The journal as this object knows it, or as another writer left it since.
+  void refresh() {
+    std::error_code error;
+    const auto size = std::filesystem::file_size(journal_path(options.base_path), error);
+    if (!tail_pending && (error ? 0 : size) != journal_size) inspect();
+  }
+
+  [[nodiscard]] bool cut_tail() {
+    std::error_code error;
+    std::filesystem::resize_file(journal_path(options.base_path), journal_size, error);
+    tail_pending = static_cast<bool>(error);
+    return !tail_pending;
+  }
+
+  [[nodiscard]] bool forget_journal() {
+    if (!truncate_journal(journal_path(options.base_path))) return false;
+    entry_count = 0;
+    journal_size = 0;
+    journal_generation = StoreGeneration{};
+    tail_pending = false;
+    journal_fault = ReasonCode::Ok;
+    return true;
+  }
 };
+
+namespace {
+
+// Encodes a state and reads it back once: what a later open would refuse is
+// refused now, while the previous state is still there.
+[[nodiscard]] Outcome<Writer> encode_readable(const RegistryState& state) {
+  Writer writer;
+  encode(writer, state);
+  Reader reader(writer.span());
+  RegistryState decoded;
+  if (!decode(reader, decoded)) {
+    return Outcome<Writer>(Status::failure(
+        is_failure(reader.failure()) ? reader.failure() : ReasonCode::StoreSemanticMismatch,
+        "the state could not be read back"));
+  }
+  return Outcome<Writer>(std::move(writer));
+}
+
+}  // namespace
 
 Store::Store(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
@@ -566,6 +729,10 @@ Outcome<OpenReport> Store::open(const StoreOptions& options) {
     report.journal_bytes = data.size();
     JournalScan scan;
     scan_journal(data, options.limits, scan);
+    if (scan.refused) {
+      return Outcome<OpenReport>(
+          Status::failure(scan.reason, "journal rejected; it was left as it is"));
+    }
     report.journal_entries_scanned = scan.entries_seen;
     report.journal_entries_dropped = scan.entries_dropped;
     report.bytes_discarded = scan.bytes_discarded;
@@ -596,7 +763,8 @@ Outcome<OpenReport> Store::open(const StoreOptions& options) {
     }
 
     // Remove the refused tail so subsequent appends start from clean bytes.
-    if (scan.bytes_discarded > 0) {
+    // A store without a recoverable state is refused below and stays untouched.
+    if (scan.bytes_discarded > 0 && have_state) {
       std::error_code resize_error;
       std::filesystem::resize_file(journal_file, scan.valid_bytes, resize_error);
       if (resize_error) {
@@ -631,9 +799,11 @@ Outcome<OpenReport> Store::open(const StoreOptions& options) {
   if (!have_state && report.existed) {
     // Refuse with the precise cause when one is known; a refusal that hides why
     // it happened would be as unhelpful as a fabricated success.
-    const ReasonCode cause = report.reason == ReasonCode::StoreEmptyNew || report.reason == ReasonCode::Ok
-                                 ? ReasonCode::RecoveryRefused
-                                 : report.reason;
+    const bool no_cause = report.reason == ReasonCode::StoreEmptyNew ||
+                          report.reason == ReasonCode::Ok ||
+                          report.reason == ReasonCode::RecoveryCleanOpen ||
+                          report.reason == ReasonCode::RecoveryJournalReplayed;
+    const ReasonCode cause = no_cause ? ReasonCode::RecoveryRefused : report.reason;
     return Outcome<OpenReport>(
         Status::failure(cause, "store exists but holds no recoverable state"));
   }
@@ -648,18 +818,14 @@ Outcome<std::unique_ptr<Store>> Store::bind(const StoreOptions& options) {
   }
   auto impl = std::make_unique<Impl>();
   impl->options = options;
-  const std::string journal_file = journal_path(options.base_path);
-  std::error_code error;
-  if (std::filesystem::exists(journal_file, error) && !error) {
-    impl->journal_size = std::filesystem::file_size(journal_file, error);
-    if (error) impl->journal_size = 0;
-  }
+  impl->inspect();
   return Outcome<std::unique_ptr<Store>>(std::unique_ptr<Store>(new Store(std::move(impl))));
 }
 
 Outcome<CommitToken> Store::write_snapshot(const RegistryState& state, Tick now) {
-  Writer writer;
-  encode(writer, state);
+  auto encoded = encode_readable(state);
+  if (!encoded.ok()) return Outcome<CommitToken>(encoded.status());
+  const Writer& writer = encoded.value();
   if (writer.size() > impl_->options.limits.max_snapshot_bytes) {
     return Outcome<CommitToken>(Status::failure(ReasonCode::StoreOversized,
                                                 "encoded state exceeds the snapshot bound"));
@@ -702,7 +868,7 @@ Outcome<CommitToken> Store::write_snapshot(const RegistryState& state, Tick now)
   {
     auto handle = open_file(temporary, "wb");
     if (!handle.ok()) return Outcome<CommitToken>(handle.status());
-    if (!write_all(handle.value().get(), file_bytes)) {
+    if (!write_all(handle.value().get(), file_bytes) || !handle.value().flush()) {
       return Outcome<CommitToken>(
           Status::failure(ReasonCode::StoreWriteFailed, "snapshot payload write failed"));
     }
@@ -729,10 +895,15 @@ Outcome<CommitToken> Store::write_snapshot(const RegistryState& state, Tick now)
 #if defined(_WIN32)
     // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION and ERROR_LOCK_VIOLATION.
     std::error_code kind;
+    // Some standard libraries report them as the POSIX errors they come closest to.
+    const bool in_use =
+        (rename_error.category() == std::system_category() &&
+         (rename_error.value() == 5 || rename_error.value() == 32 || rename_error.value() == 33)) ||
+        rename_error == std::errc::permission_denied ||
+        rename_error == std::errc::device_or_resource_busy ||
+        rename_error == std::errc::no_lock_available;
     const bool transient =
-        rename_error.category() == std::system_category() &&
-        (rename_error.value() == 5 || rename_error.value() == 32 || rename_error.value() == 33) &&
-        !std::filesystem::is_directory(impl_->options.base_path, kind);
+        in_use && !std::filesystem::is_directory(impl_->options.base_path, kind);
 #else
     const bool transient = false;
 #endif
@@ -745,6 +916,19 @@ Outcome<CommitToken> Store::write_snapshot(const RegistryState& state, Tick now)
     return Outcome<CommitToken>(
         Status::failure(ReasonCode::StoreWriteFailed, "snapshot rename failed"));
   }
+  if (impl_->options.sync_on_commit && !sync_directory(impl_->options.base_path)) {
+    return Outcome<CommitToken>(
+        Status::failure(ReasonCode::StoreSyncFailed, "directory synchronisation failed"));
+  }
+  // The snapshot is the whole state. Journal entries of the same or a later
+  // generation would hide it from the next open.
+  impl_->refresh();
+  if ((impl_->journal_size > 0 || impl_->tail_pending) &&
+      impl_->journal_generation >= state.store_generation && !impl_->forget_journal()) {
+    return Outcome<CommitToken>(
+        Status::failure(ReasonCode::StoreWriteFailed, "journal truncation failed"));
+  }
+  impl_->generation = state.store_generation;
 
   CommitToken token;
   token.generation = state.store_generation;
@@ -757,6 +941,15 @@ Outcome<CommitToken> Store::write_snapshot(const RegistryState& state, Tick now)
 }
 
 Outcome<CommitToken> Store::append(JournalKind kind, std::span<const std::uint8_t> payload, Tick now) {
+  impl_->refresh();
+  if (impl_->journal_fault != ReasonCode::Ok) {
+    return Outcome<CommitToken>(
+        Status::failure(impl_->journal_fault, "nothing is appended to a journal that is refused"));
+  }
+  if (impl_->tail_pending && !impl_->cut_tail()) {
+    return Outcome<CommitToken>(
+        Status::failure(ReasonCode::StoreWriteFailed, "journal tail could not be truncated"));
+  }
   if (payload.size() > impl_->options.limits.max_journal_entry_bytes) {
     return Outcome<CommitToken>(
         Status::failure(ReasonCode::StoreOversized, "journal entry exceeds the entry bound"));
@@ -764,11 +957,11 @@ Outcome<CommitToken> Store::append(JournalKind kind, std::span<const std::uint8_
   if (impl_->journal_size + payload.size() + kJournalHeaderSize + kJournalTrailerSize >
       impl_->options.limits.max_journal_bytes) {
     return Outcome<CommitToken>(
-        Status::failure(ReasonCode::StoreRotationPerformed, "journal byte bound reached"));
+        Status::failure(ReasonCode::StoreOversized, "journal byte bound reached"));
   }
   if (impl_->entry_count >= impl_->options.limits.max_journal_entries) {
     return Outcome<CommitToken>(
-        Status::failure(ReasonCode::StoreRotationPerformed, "journal entry bound reached"));
+        Status::failure(ReasonCode::StoreOversized, "journal entry bound reached"));
   }
 
   JournalHeader header;
@@ -782,24 +975,33 @@ Outcome<CommitToken> Store::append(JournalKind kind, std::span<const std::uint8_
   std::vector<std::uint8_t> frame = serialize_journal_header(header);
   frame.insert(frame.end(), payload.begin(), payload.end());
   put_u32(frame, crc32c(payload));
-  put_u32(frame, 0);
+  put_u32(frame, semantic_fingerprint());
 
   const std::string journal_file = journal_path(impl_->options.base_path);
+  std::error_code error;
+  const bool created = !std::filesystem::exists(journal_file, error);
   auto handle = open_file(journal_file, "ab");
   if (!handle.ok()) return Outcome<CommitToken>(handle.status());
-  if (!write_all(handle.value().get(), frame)) {
-    return Outcome<CommitToken>(
-        Status::failure(ReasonCode::StoreWriteFailed, "journal append failed"));
-  }
-  if (impl_->options.sync_on_commit && !handle.value().sync()) {
-    return Outcome<CommitToken>(
-        Status::failure(ReasonCode::StoreSyncFailed, "journal synchronisation failed"));
+  ReasonCode fault = ReasonCode::Ok;
+  if (!write_all(handle.value().get(), frame) || !handle.value().flush()) {
+    fault = ReasonCode::StoreWriteFailed;
+  } else if (impl_->options.sync_on_commit &&
+             (!handle.value().sync() || (created && !sync_directory(journal_file)))) {
+    fault = ReasonCode::StoreSyncFailed;
   }
   handle.value().close();
+  if (fault != ReasonCode::Ok) {
+    // A part of the entry may be there. It is taken back, now or before the next
+    // append; an entry behind it could never be read.
+    impl_->tail_pending = true;
+    (void)impl_->cut_tail();
+    return Outcome<CommitToken>(Status::failure(fault, "journal append failed"));
+  }
 
   impl_->sequence = header.sequence;
   ++impl_->entry_count;
   impl_->journal_size += frame.size();
+  impl_->journal_generation = impl_->generation;
   impl_->written += frame.size();
 
   CommitToken token;
@@ -813,26 +1015,37 @@ Outcome<CommitToken> Store::append(JournalKind kind, std::span<const std::uint8_
 
 Outcome<CommitToken> Store::commit(const RegistryState& state, Tick now,
                                    std::vector<ReasonCode>& notes) {
-  impl_->generation = state.store_generation;
-  Writer writer;
-  encode(writer, state);
-  if (writer.size() > impl_->options.limits.max_journal_entry_bytes) {
-    // The state no longer fits one journal entry, so the durable commit is the
+  impl_->refresh();
+  if (impl_->journal_fault != ReasonCode::Ok) {
+    return Outcome<CommitToken>(
+        Status::failure(impl_->journal_fault, "nothing is committed to a journal that is refused"));
+  }
+  if (state.store_generation < impl_->generation) {
+    return Outcome<CommitToken>(Status::failure(
+        ReasonCode::StoreGenerationReplay, "the store already holds a later generation"));
+  }
+  auto encoded = encode_readable(state);
+  if (!encoded.ok()) return Outcome<CommitToken>(encoded.status());
+  const Writer& writer = encoded.value();
+  const StoreLimits& limits = impl_->options.limits;
+  if (writer.size() > limits.max_journal_entry_bytes ||
+      impl_->journal_size + writer.size() + kJournalHeaderSize + kJournalTrailerSize >
+          limits.max_journal_bytes ||
+      impl_->entry_count >= limits.max_journal_entries) {
+    // The state no longer fits the journal, so the durable commit is the
     // snapshot file itself.
     auto written = write_snapshot(state, now);
     if (!written.ok()) return written;
     notes.push_back(ReasonCode::StoreCommitDurable);
     notes.push_back(ReasonCode::StoreRotationPerformed);
-    if (!truncate_journal(journal_path(impl_->options.base_path))) {
+    if (!impl_->forget_journal()) {
       return Outcome<CommitToken>(
           Status::failure(ReasonCode::StoreWriteFailed, "journal rotation failed"));
     }
-    impl_->entry_count = 0;
-    impl_->journal_size = 0;
     canonicalize_reasons(notes);
     return written;
   }
-
+  impl_->generation = state.store_generation;
   auto appended = append(JournalKind::StateSnapshot, writer.span(), now);
   if (!appended.ok()) return appended;
   notes.push_back(ReasonCode::StoreCommitDurable);
@@ -840,15 +1053,9 @@ Outcome<CommitToken> Store::commit(const RegistryState& state, Tick now,
   const bool rotate =
       impl_->options.compact_after_entries != 0 &&
       impl_->entry_count >= impl_->options.compact_after_entries;
-  if (rotate) {
-    auto written = write_snapshot(state, now);
-    if (!written.ok()) return written;
-    if (!truncate_journal(journal_path(impl_->options.base_path))) {
-      return Outcome<CommitToken>(
-          Status::failure(ReasonCode::StoreWriteFailed, "journal rotation failed"));
-    }
-    impl_->entry_count = 0;
-    impl_->journal_size = 0;
+  // The state is durable already. A rotation that fails is tried again with the
+  // next commit.
+  if (rotate && write_snapshot(state, now).ok() && impl_->forget_journal()) {
     notes.push_back(ReasonCode::StoreRotationPerformed);
   }
   canonicalize_reasons(notes);
@@ -858,12 +1065,10 @@ Outcome<CommitToken> Store::commit(const RegistryState& state, Tick now,
 Outcome<CommitToken> Store::compact(const RegistryState& state, Tick now) {
   auto written = write_snapshot(state, now);
   if (!written.ok()) return written;
-  if (!truncate_journal(journal_path(impl_->options.base_path))) {
+  if (!impl_->forget_journal()) {
     return Outcome<CommitToken>(
         Status::failure(ReasonCode::StoreWriteFailed, "journal truncation failed"));
   }
-  impl_->entry_count = 0;
-  impl_->journal_size = 0;
   return written;
 }
 

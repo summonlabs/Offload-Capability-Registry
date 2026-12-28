@@ -388,6 +388,7 @@ bool decode(Reader& r, EvictionLedgerResponse& value) {
     return false;
   }
   value.entries.clear();
+  if (!r.holds(count)) return false;
   value.entries.resize(count);
   for (std::uint32_t i = 0; i < count; ++i) {
     if (!decode(r, value.entries[i])) return false;
@@ -428,6 +429,7 @@ bool decode(Reader& r, QueryResult& value) {
     return false;
   }
   value.reasons.clear();
+  if (!r.holds(reason_count)) return false;
   value.reasons.resize(reason_count);
   for (std::uint32_t i = 0; i < reason_count; ++i) {
     if (!r.reason(value.reasons[i])) return false;
@@ -440,6 +442,7 @@ bool decode(Reader& r, QueryResult& value) {
     return false;
   }
   value.facts.clear();
+  if (!r.holds(fact_count)) return false;
   value.facts.resize(fact_count);
   for (std::uint32_t i = 0; i < fact_count; ++i) {
     if (!decode(r, value.facts[i])) return false;
@@ -518,6 +521,7 @@ bool decode(Reader& r, Explanation& value) {
     return false;
   }
   value.involved_sources.clear();
+  if (!r.holds(count)) return false;
   value.involved_sources.resize(count);
   for (std::uint32_t i = 0; i < count; ++i) {
     if (!decode(r, value.involved_sources[i])) return false;
@@ -563,6 +567,7 @@ bool decode(Reader& r, AdmissionOutcome& value) {
       return false;
     }
     target.clear();
+    if (!r.holds(count)) return false;
     target.resize(count);
     for (std::uint32_t i = 0; i < count; ++i) {
       if (!decode(r, target[i])) return false;
@@ -602,6 +607,7 @@ bool decode(Reader& r, RetirementOutcome& value) {
       return false;
     }
     target.clear();
+    if (!r.holds(count)) return false;
     target.resize(count);
     for (std::uint32_t i = 0; i < count; ++i) {
       if (!decode(r, target[i])) return false;
@@ -701,6 +707,7 @@ bool decode(Reader& r, CompatibilityDecision& value) {
     return false;
   }
   value.reasons.clear();
+  if (!r.holds(reason_count)) return false;
   value.reasons.resize(reason_count);
   for (std::uint32_t i = 0; i < reason_count; ++i) {
     if (!r.reason(value.reasons[i])) return false;
@@ -713,6 +720,7 @@ bool decode(Reader& r, CompatibilityDecision& value) {
     return false;
   }
   value.evidence.clear();
+  if (!r.holds(evidence_count)) return false;
   value.evidence.resize(evidence_count);
   for (std::uint32_t i = 0; i < evidence_count; ++i) {
     if (!decode(r, value.evidence[i])) return false;
@@ -724,6 +732,7 @@ bool decode(Reader& r, CompatibilityDecision& value) {
     return false;
   }
   value.evidence_facts.clear();
+  if (!r.holds(fact_count)) return false;
   value.evidence_facts.resize(fact_count);
   for (std::uint32_t i = 0; i < fact_count; ++i) {
     if (!decode(r, value.evidence_facts[i])) return false;

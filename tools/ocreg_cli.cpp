@@ -1,8 +1,10 @@
 // Offload Capability Registry - inspection and driver CLI.
 // Copyright 2026 Summon Software Labs.
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <string>
 #include <utility>
@@ -126,14 +128,21 @@ struct StoreLoad {
   return result;
 }
 
-[[nodiscard]] RegistryPolicy policy_from(const Arguments& arguments) {
-  const auto path = arguments.get("policy");
-  if (!path.has_value()) return ocreg::make_lab_policy();
+// The policy the caller names, or nothing. Another policy than the named one
+// would decide about authority behind the caller's back.
+[[nodiscard]] bool policy_from(const Arguments& arguments, RegistryPolicy& out) {
   std::string document;
-  if (!ocreg::tools::read_text_file(*path, document)) return ocreg::make_lab_policy();
+  if (!ocreg::tools::read_text_file(arguments.get_or("policy", ""), document)) {
+    std::cerr << "policy file could not be read: " << arguments.get_or("policy", "") << '\n';
+    return false;
+  }
   auto parsed = ocreg::parse_policy_document(document);
-  if (!parsed.ok()) return ocreg::make_lab_policy();
-  return parsed.value();
+  if (!parsed.ok()) {
+    ocreg::tools::print_error(parsed.reason(), parsed.detail());
+    return false;
+  }
+  out = std::move(parsed.value());
+  return true;
 }
 
 [[nodiscard]] Tick tick_from(const Arguments& arguments) {
@@ -248,7 +257,7 @@ struct StoreLoad {
     return kExitFailure;
   }
   RegistryState state = std::move(imported.value().state);
-  if (arguments.flag("policy")) state.policy = policy_from(arguments);
+  if (arguments.flag("policy") && !policy_from(arguments, state.policy)) return kExitFailure;
   state.store_generation = ocreg::StoreGeneration(state.store_generation.value() + 1);
   StoreOptions options;
   options.base_path = *store;
@@ -289,10 +298,25 @@ struct StoreLoad {
     return kExitFailure;
   }
   RegistryState source = std::move(imported.value().state);
-  RegistryPolicy policy = arguments.flag("policy") ? policy_from(arguments) : source.policy;
+  // The records are admitted to what the store holds already.
+  StoreLoad existing = load_store(*store);
+  if (!existing.ok) {
+    ocreg::tools::print_error(existing.reason, existing.detail);
+    return kExitFailure;
+  }
+  const bool has_state = !existing.state.epoch.is_unset();
+  RegistryPolicy policy = has_state ? existing.state.policy : source.policy;
+  if (arguments.flag("policy") && !policy_from(arguments, policy)) return kExitFailure;
   const Tick now = tick_from(arguments);
-
   Registry registry(policy);
+  if (has_state) {
+    existing.state.policy = policy;
+    auto adopted = registry.adopt_state(existing.state, now);
+    if (!adopted.ok()) {
+      ocreg::tools::print_error(adopted.reason(), adopted.detail());
+      return kExitFailure;
+    }
+  }
   std::uint64_t accepted = 0;
   std::uint64_t idempotent = 0;
   std::uint64_t refused = 0;
@@ -300,14 +324,45 @@ struct StoreLoad {
   // Install the recorded incarnation layout first so that evidence attached to
   // a superseded incarnation is admitted and fenced rather than misattributed.
   for (const auto& entry : source.incarnations) {
+    const auto known = registry.current_incarnation(entry.device);
+    if (known.ok() && known.value() > entry.current) continue;
     auto installed = registry.set_device_incarnation(entry.device, entry.current, now);
     if (!installed.ok()) {
       ocreg::tools::print_error(installed.reason(), installed.detail());
       return kExitFailure;
     }
   }
+  // A retirement takes effect where it took place: behind the records it ended
+  // and before the ones that came later.
+  std::map<ocreg::EvidenceKey, ocreg::RetirementRecord> retirements;
+  for (const auto& tombstone : source.tombstones) retirements[tombstone.key] = tombstone;
+  const auto retire = [&](const ocreg::RetirementRecord& record) {
+    ocreg::RetirementRequest request;
+    request.device = record.key.device;
+    request.kind = record.key.kind;
+    request.source = record.key.source;
+    request.generation = record.generation;
+    request.retired_at = record.retired_at;
+    request.reason = record.reason;
+    const auto outcome = registry.retire(request, now);
+    if (!outcome.ok()) {
+      ++refused;
+      refusals.push_back(outcome.reason());
+    }
+  };
   for (const auto& record : source.records) {
     const ocreg::CapabilityEvidence& evidence = record.evidence;
+    if (record.lifecycle == EvidenceLifecycle::Rejected) {
+      // It was refused once and is no evidence.
+      ++refused;
+      refusals.push_back(record.admission_reason);
+      continue;
+    }
+    if (const auto ended = retirements.find(evidence.key);
+        ended != retirements.end() && ended->second.generation < evidence.generation) {
+      retire(ended->second);
+      retirements.erase(ended);
+    }
     ocreg::AdmissionRequest request;
     request.device = evidence.key.device;
     request.kind = evidence.key.kind;
@@ -337,6 +392,10 @@ struct StoreLoad {
       ++accepted;
     }
   }
+  for (const auto& [key, record] : retirements) {
+    (void)key;
+    retire(record);
+  }
 
   RegistryState committed_state;
   {
@@ -346,7 +405,8 @@ struct StoreLoad {
       return kExitFailure;
     }
     committed_state = std::move(snapshot.value());
-    committed_state.store_generation = ocreg::StoreGeneration(source.store_generation.value() + 1);
+    committed_state.store_generation = ocreg::StoreGeneration(
+        std::max(existing.state.store_generation, source.store_generation).value() + 1);
   }
   StoreOptions options;
   options.base_path = *store;
@@ -384,7 +444,7 @@ struct StoreLoad {
   if (!parsed_provider.has_value() || !parsed_model.has_value()) return false;
   bool ok = false;
   const std::uint64_t unit_index = ocreg::tools::parse_unsigned(*unit, ok);
-  if (!ok) return false;
+  if (!ok || unit_index > ocreg::kMaxDeviceUnitIndex) return false;
   const std::uint64_t incarnation_id = ocreg::tools::parse_unsigned(*incarnation, ok);
   if (!ok || incarnation_id == 0) return false;
   out.device.provider = *parsed_provider;
@@ -594,6 +654,14 @@ int main(int argc, char** argv) {
   if (arguments.command.empty() || arguments.command == "help" || arguments.command == "--help") {
     print_usage();
     return arguments.command.empty() ? kExitUsage : kExitOk;
+  }
+  if (const auto tick = arguments.get("tick"); tick.has_value()) {
+    bool ok = false;
+    (void)ocreg::tools::parse_unsigned(*tick, ok);
+    if (!ok) {
+      std::cerr << "tick must be an unsigned 64-bit number\n";
+      return kExitUsage;
+    }
   }
   if (arguments.command == "verify") return command_verify(arguments);
   if (arguments.command == "stats") return command_stats(arguments);

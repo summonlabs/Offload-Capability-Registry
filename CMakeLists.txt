@@ -65,9 +65,17 @@ set_target_properties(ocreg PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   VERSION ${PROJECT_VERSION}
   SOVERSION ${PROJECT_VERSION_MAJOR}
+  WINDOWS_EXPORT_ALL_SYMBOLS ON
   EXPORT_NAME ocreg)
 
 ocreg_apply_warnings(ocreg)
+
+if(NOT MSVC)
+  # The service, the client and the registry use threads and locks.
+  set(THREADS_PREFER_PTHREAD_FLAG ON)
+  find_package(Threads REQUIRED)
+  target_link_libraries(ocreg PUBLIC Threads::Threads)
+endif()
 
 if(WIN32)
   target_compile_definitions(ocreg PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
